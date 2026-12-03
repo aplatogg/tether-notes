@@ -5,6 +5,8 @@ import {
   EditorContent,
   Extension,
   InputRule,
+  mergeAttributes,
+  Node,
   NodeViewContent,
   NodeViewWrapper,
   ReactNodeViewRenderer,
@@ -39,15 +41,20 @@ import { TableCell } from "@tiptap/extension-table-cell";
 import { TableHeader } from "@tiptap/extension-table-header";
 import Image from "@tiptap/extension-image";
 import {
+  ArrowDownWideNarrow,
   Bold,
   Check,
   Code,
   Copy,
   ChevronDown,
+  FileText,
   Highlighter,
   ImagePlus,
+  Mic,
   Minus,
+  NotebookTabs,
   PanelRight,
+  PenTool,
   Italic,
   Link2,
   List,
@@ -55,6 +62,7 @@ import {
   ListOrdered,
   Quote,
   Redo2,
+  SlidersHorizontal,
   Strikethrough,
   Table2,
   Underline as UnderlineIcon,
@@ -62,9 +70,176 @@ import {
 } from "lucide-react";
 import { countWords, markdownToHtml } from "@/lib/notes/rich";
 import { copyTextToClipboard } from "@/lib/notes/clipboard";
+import { SketchModal } from "@/components/notes/sketch-modal";
+import { VoiceRecorderModal, type VoiceNotePayload } from "@/components/notes/voice-recorder-modal";
 
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
+const MAX_INLINE_PDF_BYTES = 3 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = /^image\/(?:png|jpe?g|gif|webp)$/i;
+
+function formatFileSize(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function insertPdfFileIntoEditor(editor: Editor, file: File | undefined): boolean {
+  if (!file || file.type !== "application/pdf") return false;
+  if (file.size > MAX_INLINE_PDF_BYTES) {
+    window.alert("Inline PDF must be under 3 MB. Use the Attachments panel for larger files.");
+    return true;
+  }
+  const reader = new FileReader();
+  reader.onload = () => {
+    if (typeof reader.result === "string") {
+      editor
+        .chain()
+        .focus()
+        .insertContent({
+          type: "pdfCard",
+          attrs: {
+            src: reader.result,
+            name: file.name || "document.pdf",
+            size: formatFileSize(file.size),
+          },
+        })
+        .run();
+    }
+  };
+  reader.readAsDataURL(file);
+  return true;
+}
+
+const VoiceNoteBlock = Node.create({
+  name: "voiceNote",
+  group: "block",
+  atom: true,
+  selectable: true,
+  addAttributes() {
+    return {
+      src: { default: "" },
+      duration: { default: "00:00" },
+      transcript: { default: "" },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: 'div[data-type="voice-note"]',
+        getAttrs: (el) => {
+          const element = el as HTMLElement;
+          const audio = element.querySelector("audio");
+          return {
+            src: audio?.getAttribute("src") ?? "",
+            duration: element.getAttribute("data-duration") ?? "00:00",
+            transcript: element.getAttribute("data-transcript") ?? "",
+          };
+        },
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    const src = String(HTMLAttributes.src ?? "");
+    const duration = String(HTMLAttributes.duration ?? "00:00");
+    const transcript = String(HTMLAttributes.transcript ?? "");
+    const children: unknown[] = [
+      ["div", { class: "voice-note-card-head" }, ["span", {}, `Voice Note (${duration})`]],
+      ["audio", { controls: "", src }],
+    ];
+    if (transcript) {
+      children.push(["p", { class: "voice-note-transcript" }, transcript]);
+    }
+    return [
+      "div",
+      mergeAttributes({
+        "data-type": "voice-note",
+        "data-duration": duration,
+        "data-transcript": transcript,
+        class: "voice-note-card",
+      }),
+      ...children,
+    ];
+  },
+});
+
+const PdfCardBlock = Node.create({
+  name: "pdfCard",
+  group: "block",
+  atom: true,
+  selectable: true,
+  addAttributes() {
+    return {
+      src: { default: "" },
+      name: { default: "document.pdf" },
+      size: { default: "" },
+    };
+  },
+  parseHTML() {
+    return [
+      {
+        tag: 'div[data-type="pdf-card"]',
+        getAttrs: (el) => {
+          const element = el as HTMLElement;
+          const link = element.querySelector("a");
+          return {
+            src: link?.getAttribute("href") ?? "",
+            name: element.getAttribute("data-pdf-name") ?? "document.pdf",
+            size: element.getAttribute("data-pdf-size") ?? "",
+          };
+        },
+      },
+    ];
+  },
+  renderHTML({ HTMLAttributes }) {
+    const src = String(HTMLAttributes.src ?? "");
+    const name = String(HTMLAttributes.name ?? "document.pdf");
+    const size = String(HTMLAttributes.size ?? "");
+    return [
+      "div",
+      mergeAttributes({
+        "data-type": "pdf-card",
+        "data-pdf-name": name,
+        "data-pdf-size": size,
+        class: "pdf-inline-card",
+      }),
+      ["span", { class: "pdf-inline-title" }, `PDF: ${name}${size ? ` (${size})` : ""}`],
+      [
+        "a",
+        {
+          href: src,
+          download: name,
+          "data-pdf-download": "true",
+          target: "_blank",
+          rel: "noopener noreferrer",
+        },
+        "Open / Download",
+      ],
+    ];
+  },
+});
+
+/** Moves checked items to the bottom of the active task list (Apple Notes style). */
+function sortCompletedTasks(editor: Editor): boolean {
+  const { state, view } = editor;
+  const { $from } = state.selection;
+  for (let d = $from.depth; d > 0; d -= 1) {
+    const node = $from.node(d);
+    if (node.type.name === "taskList") {
+      const items: typeof node.content extends { child: (i: number) => infer R } ? R[] : never[] = [];
+      for (let i = 0; i < node.childCount; i += 1) {
+        items.push(node.child(i));
+      }
+      const unchecked = items.filter((item) => !item.attrs.checked);
+      const checked = items.filter((item) => Boolean(item.attrs.checked));
+      if (checked.length === 0 || unchecked.length === 0) return false;
+      const sorted = node.type.create(node.attrs, [...unchecked, ...checked]);
+      const pos = $from.before(d);
+      view.dispatch(state.tr.replaceWith(pos, pos + node.nodeSize, sorted));
+      return true;
+    }
+  }
+  return false;
+}
 
 function insertImageFileIntoEditor(editor: Editor, file: File | undefined): boolean {
   if (!file || !ALLOWED_IMAGE_MIME.test(file.type)) return false;
@@ -139,12 +314,20 @@ const CopyableCodeBlock = CodeBlock.extend({
   },
 });
 
+export interface SlashActions {
+  openSketch?: () => void;
+  openVoice?: () => void;
+  openImage?: () => void;
+  openPdf?: () => void;
+  openNoteLink?: () => void;
+}
+
 export interface SlashCommandItem {
   id: string;
   label: string;
   shortcut: string;
   keywords: string[];
-  run: (editor: Editor) => void;
+  run: (editor: Editor, actions?: SlashActions) => void;
 }
 
 export const SLASH_COMMANDS: SlashCommandItem[] = [
@@ -219,12 +402,63 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: ["divider", "hr", "line", "rule"],
     run: (editor) => editor.chain().focus().setHorizontalRule().run(),
   },
+  {
+    id: "sketch",
+    label: "Sketch drawing",
+    shortcut: "/sketch",
+    keywords: ["sketch", "draw", "drawing", "canvas", "pen"],
+    run: (_editor, actions) => actions?.openSketch?.(),
+  },
+  {
+    id: "voice",
+    label: "Voice note",
+    shortcut: "/voice",
+    keywords: ["voice", "audio", "mic", "record"],
+    run: (_editor, actions) => actions?.openVoice?.(),
+  },
+  {
+    id: "image",
+    label: "Insert image",
+    shortcut: "/image",
+    keywords: ["image", "photo", "picture", "img"],
+    run: (_editor, actions) => actions?.openImage?.(),
+  },
+  {
+    id: "pdf",
+    label: "Attach PDF card",
+    shortcut: "/pdf",
+    keywords: ["pdf", "document", "file"],
+    run: (_editor, actions) => actions?.openPdf?.(),
+  },
+  {
+    id: "note-link",
+    label: "Link another note",
+    shortcut: "[[",
+    keywords: ["link", "note", "backlink", "wikilink"],
+    run: (_editor, actions) => actions?.openNoteLink?.(),
+  },
 ];
 
 interface SlashMatch {
   query: string;
   from: number;
   to: number;
+}
+
+function detectNoteLinkMatch(editor: Editor): SlashMatch | null {
+  const { selection } = editor.state;
+  if (!selection.empty) return null;
+  if (editor.isActive("codeBlock")) return null;
+  const { $from } = selection;
+  const textBefore = $from.parent.textBetween(0, $from.parentOffset, "\n", "\0");
+  const match = /\[\[([^\n\]]{0,40})$/.exec(textBefore);
+  if (!match) return null;
+  const query = (match[1] ?? "").toLowerCase();
+  return {
+    query,
+    from: $from.pos - (query.length + 2),
+    to: $from.pos,
+  };
 }
 
 function detectSlashMatch(editor: Editor): SlashMatch | null {
@@ -352,9 +586,17 @@ const TabKeymap = Extension.create({
   },
 });
 
+interface NoteLinkTarget {
+  id: string;
+  title: string;
+}
+
 interface RichEditorProps {
   value: string;
   readOnly?: boolean;
+  allNotes?: NoteLinkTarget[];
+  currentNoteId?: string;
+  onOpenNoteById?: (id: string) => void;
   onChange: (html: string) => void;
   onSaveShortcut?: () => void;
 }
@@ -391,7 +633,7 @@ function HighlightControl({ editor }: { editor: Editor }) {
   useEffect(() => {
     if (!open) return;
     const close = (event: MouseEvent) => {
-      if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
+      if (!wrapRef.current?.contains(event.target as globalThis.Node | null)) setOpen(false);
     };
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
@@ -468,10 +710,22 @@ function Toolbar({
   editor,
   panelOpen,
   onTogglePanel,
+  onOpenImage,
+  onOpenPdf,
+  onOpenSketch,
+  onOpenVoice,
+  onOpenNoteLink,
+  className = "",
 }: {
   editor: Editor;
   panelOpen: boolean;
   onTogglePanel: () => void;
+  onOpenImage: () => void;
+  onOpenPdf: () => void;
+  onOpenSketch: () => void;
+  onOpenVoice: () => void;
+  onOpenNoteLink: () => void;
+  className?: string;
 }) {
   const [, force] = useState(0);
 
@@ -484,8 +738,6 @@ function Toolbar({
       editor.off("selectionUpdate", rerender);
     };
   }, [editor]);
-
-  const imageInputRef = useRef<HTMLInputElement>(null);
 
   function promptLink() {
     const previous = editor.getAttributes("link").href as string | undefined;
@@ -501,7 +753,7 @@ function Toolbar({
   }
 
   return (
-    <div className="editor-format-bar rich-toolbar" role="toolbar" aria-label="Text formatting">
+    <div className={`editor-format-bar rich-toolbar ${className}`.trim()} role="toolbar" aria-label="Text formatting">
       <ToolButton label="Bold" active={editor.isActive("bold")} onClick={() => editor.chain().focus().toggleBold().run()}>
         <Bold aria-hidden="true" />
       </ToolButton>
@@ -557,6 +809,11 @@ function Toolbar({
       <ToolButton label="Checklist" active={editor.isActive("taskList")} onClick={() => editor.chain().focus().toggleTaskList().run()}>
         <ListChecks aria-hidden="true" />
       </ToolButton>
+      {editor.isActive("taskList") ? (
+        <ToolButton label="Move checked to bottom" onClick={() => sortCompletedTasks(editor)}>
+          <ArrowDownWideNarrow aria-hidden="true" />
+        </ToolButton>
+      ) : null}
       <ToolButton label="Quote" active={editor.isActive("blockquote")} onClick={() => editor.chain().focus().toggleBlockquote().run()}>
         <Quote aria-hidden="true" />
       </ToolButton>
@@ -572,20 +829,21 @@ function Toolbar({
       <ToolButton label="Link" active={editor.isActive("link")} onClick={promptLink}>
         <Link2 aria-hidden="true" />
       </ToolButton>
-      <ToolButton label="Image" onClick={() => imageInputRef.current?.click()}>
+      <ToolButton label="Link note ([[" onClick={onOpenNoteLink}>
+        <NotebookTabs aria-hidden="true" />
+      </ToolButton>
+      <ToolButton label="Image" onClick={onOpenImage}>
         <ImagePlus aria-hidden="true" />
       </ToolButton>
-      <input
-        ref={imageInputRef}
-        type="file"
-        accept="image/png,image/jpeg,image/gif,image/webp"
-        className="sr-only"
-        aria-label="Insert image"
-        onChange={(event) => {
-          insertImageFileIntoEditor(editor, event.target.files?.[0]);
-          event.currentTarget.value = "";
-        }}
-      />
+      <ToolButton label="Attach PDF" onClick={onOpenPdf}>
+        <FileText aria-hidden="true" />
+      </ToolButton>
+      <ToolButton label="Sketch" onClick={onOpenSketch}>
+        <PenTool aria-hidden="true" />
+      </ToolButton>
+      <ToolButton label="Voice note" onClick={onOpenVoice}>
+        <Mic aria-hidden="true" />
+      </ToolButton>
       <ToolButton
         label="Table"
         active={editor.isActive("table")}
@@ -614,15 +872,63 @@ function Toolbar({
   );
 }
 
+const NoteAwareLink = Link.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      "data-note-link": { default: null },
+      "data-note-id": { default: null },
+    };
+  },
+});
+
 export function RichEditor({
   value,
   readOnly = false,
+  allNotes = [],
+  currentNoteId,
+  onOpenNoteById,
   onChange,
   onSaveShortcut,
 }: RichEditorProps) {
   const [panelOpen, setPanelOpen] = useState(false);
   const [slashMatch, setSlashMatch] = useState<SlashMatch | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
+  const [noteLinkMatch, setNoteLinkMatch] = useState<SlashMatch | null>(null);
+  const [noteLinkOpenManual, setNoteLinkOpenManual] = useState(false);
+  const [noteLinkIndex, setNoteLinkIndex] = useState(0);
+  const [sketchOpen, setSketchOpen] = useState(false);
+  const [voiceOpen, setVoiceOpen] = useState(false);
+  const [mobileToolbarOpen, setMobileToolbarOpen] = useState(false);
+  const [bubblePos, setBubblePos] = useState<{ top: number; left: number } | null>(null);
+
+  const imageInputRef = useRef<HTMLInputElement>(null);
+  const pdfInputRef = useRef<HTMLInputElement>(null);
+  const scrollWrapRef = useRef<HTMLDivElement>(null);
+
+  function updateBubblePosition(instance: Editor) {
+    if (readOnly || instance.state.selection.empty || !instance.isFocused) {
+      setBubblePos(null);
+      return;
+    }
+    const wrap = scrollWrapRef.current;
+    if (!wrap) {
+      setBubblePos(null);
+      return;
+    }
+    try {
+      const { from, to } = instance.state.selection;
+      const start = instance.view.coordsAtPos(from);
+      const end = instance.view.coordsAtPos(to);
+      const rect = wrap.getBoundingClientRect();
+      const midX = (start.left + end.left) / 2 - rect.left;
+      const top = Math.max(8, start.top - rect.top + wrap.scrollTop - 44);
+      const left = Math.max(12, Math.min(rect.width - 220, midX - 95));
+      setBubblePos({ top, left });
+    } catch {
+      setBubblePos(null);
+    }
+  }
 
   const editor = useEditor({
     immediatelyRender: false,
@@ -637,13 +943,15 @@ export function RichEditor({
         strike: false,
       }),
       CopyableCodeBlock,
+      VoiceNoteBlock,
+      PdfCardBlock,
       BoldMark.extend({ addInputRules: () => [] }),
       ItalicMark.extend({ addInputRules: () => [] }),
       StrikeMark.extend({ addInputRules: () => [] }),
       WordLikeMarks,
       TabKeymap,
       Underline,
-      Link.configure({ openOnClick: false, autolink: true, linkOnPaste: false }),
+      NoteAwareLink.configure({ openOnClick: false, autolink: true, linkOnPaste: false }),
       TaskList,
       TaskItem.configure({ nested: true }),
       SafeHighlight.configure({ multicolor: true }),
@@ -652,12 +960,23 @@ export function RichEditor({
       TableRow,
       TableHeader,
       TableCell,
-      Placeholder.configure({ placeholder: "Start writing. Use the toolbar or type / for structure." }),
+      Placeholder.configure({ placeholder: "Start writing. Type / for blocks or [[ to link a note." }),
     ],
     content: markdownToHtml(value),
     editable: !readOnly,
     editorProps: {
       attributes: { class: "rich-content", spellcheck: "true" },
+      handleClick: (_view, _pos, event): boolean => {
+        const anchor = (event.target as HTMLElement | null)?.closest("a[data-note-link]") as HTMLAnchorElement | null;
+        if (!anchor) return false;
+        const targetId = anchor.getAttribute("data-note-id") || anchor.getAttribute("href")?.replace(/^#note:/, "");
+        if (targetId && onOpenNoteById) {
+          event.preventDefault();
+          onOpenNoteById(targetId);
+          return true;
+        }
+        return false;
+      },
       handlePaste: (view, event): boolean => {
         const plainText = event.clipboardData?.getData("text/plain") ?? "";
         if (plainText.length > 0) return false;
@@ -683,15 +1002,36 @@ export function RichEditor({
       const match = detectSlashMatch(instance);
       setSlashMatch(match);
       setSlashIndex(0);
+      const nlMatch = detectNoteLinkMatch(instance);
+      setNoteLinkMatch(nlMatch);
+      setNoteLinkIndex(0);
+      updateBubblePosition(instance);
     },
     onSelectionUpdate: ({ editor: instance }) => {
       const match = detectSlashMatch(instance);
       setSlashMatch(match);
+      const nlMatch = detectNoteLinkMatch(instance);
+      setNoteLinkMatch(nlMatch);
+      updateBubblePosition(instance);
     },
     onBlur: () => {
-      setSlashMatch(null);
+      window.setTimeout(() => {
+        setSlashMatch(null);
+        setBubblePos(null);
+      }, 120);
     },
   });
+
+  const slashActions: SlashActions = {
+    openSketch: () => setSketchOpen(true),
+    openVoice: () => setVoiceOpen(true),
+    openImage: () => imageInputRef.current?.click(),
+    openPdf: () => pdfInputRef.current?.click(),
+    openNoteLink: () => {
+      setNoteLinkOpenManual(true);
+      setNoteLinkIndex(0);
+    },
+  };
 
   const filteredSlashCommands = useMemo(() => {
     if (!slashMatch) return [];
@@ -705,11 +1045,67 @@ export function RichEditor({
     );
   }, [slashMatch]);
 
+  const noteLinkCandidates = useMemo(() => {
+    if (!noteLinkMatch && !noteLinkOpenManual) return [];
+    const q = noteLinkMatch?.query ?? "";
+    const list = allNotes.filter((n) => n.id !== currentNoteId);
+    if (!q) return list.slice(0, 8);
+    return list.filter((n) => n.title.toLowerCase().includes(q)).slice(0, 8);
+  }, [allNotes, currentNoteId, noteLinkMatch, noteLinkOpenManual]);
+
   function executeSlashCommand(cmd: SlashCommandItem) {
     if (!editor || !slashMatch) return;
     editor.chain().focus().deleteRange({ from: slashMatch.from, to: slashMatch.to }).run();
-    cmd.run(editor);
+    cmd.run(editor, slashActions);
     setSlashMatch(null);
+  }
+
+  function insertNoteLink(target: NoteLinkTarget) {
+    if (!editor) return;
+    const chain = editor.chain().focus();
+    if (noteLinkMatch) {
+      chain.deleteRange({ from: noteLinkMatch.from, to: noteLinkMatch.to });
+    }
+    chain
+      .insertContent([
+        {
+          type: "text",
+          text: target.title,
+          marks: [
+            {
+              type: "link",
+              attrs: {
+                href: `#note:${target.id}`,
+                "data-note-link": "true",
+                "data-note-id": target.id,
+              },
+            },
+          ],
+        },
+        { type: "text", text: " " },
+      ])
+      .run();
+    setNoteLinkMatch(null);
+    setNoteLinkOpenManual(false);
+  }
+
+  function handleInsertVoice(payload: VoiceNotePayload) {
+    if (!editor) return;
+    const m = Math.floor(payload.durationSec / 60);
+    const s = payload.durationSec % 60;
+    const duration = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+    editor
+      .chain()
+      .focus()
+      .insertContent({
+        type: "voiceNote",
+        attrs: {
+          src: payload.dataUrl,
+          duration,
+          transcript: payload.transcript,
+        },
+      })
+      .run();
   }
 
   useEffect(() => {
@@ -719,6 +1115,36 @@ export function RichEditor({
         event.preventDefault();
         onSaveShortcut?.();
         return;
+      }
+
+      const activeNotePicker = (noteLinkMatch || noteLinkOpenManual) && noteLinkCandidates.length > 0;
+      if (activeNotePicker && editor.isFocused) {
+        if (event.key === "ArrowDown") {
+          event.preventDefault();
+          event.stopPropagation();
+          setNoteLinkIndex((current) => (current + 1) % noteLinkCandidates.length);
+          return;
+        }
+        if (event.key === "ArrowUp") {
+          event.preventDefault();
+          event.stopPropagation();
+          setNoteLinkIndex((current) => (current - 1 + noteLinkCandidates.length) % noteLinkCandidates.length);
+          return;
+        }
+        if (event.key === "Enter" || event.key === "Tab") {
+          event.preventDefault();
+          event.stopPropagation();
+          const picked = noteLinkCandidates[noteLinkIndex] ?? noteLinkCandidates[0];
+          if (picked) insertNoteLink(picked);
+          return;
+        }
+        if (event.key === "Escape") {
+          event.preventDefault();
+          event.stopPropagation();
+          setNoteLinkMatch(null);
+          setNoteLinkOpenManual(false);
+          return;
+        }
       }
 
       if (slashMatch && filteredSlashCommands.length > 0 && editor.isFocused) {
@@ -753,7 +1179,7 @@ export function RichEditor({
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex]);
+  }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkOpenManual, noteLinkCandidates, noteLinkIndex]);
 
   // Remote updates (Realtime from another device) refresh the document only while
   // this editor is unfocused, so typing never loses the caret.
@@ -771,11 +1197,106 @@ export function RichEditor({
 
   return (
     <div className="rich-editor">
+      <input
+        ref={imageInputRef}
+        type="file"
+        accept="image/png,image/jpeg,image/gif,image/webp"
+        className="sr-only"
+        aria-label="Insert image"
+        onChange={(event) => {
+          insertImageFileIntoEditor(editor, event.target.files?.[0]);
+          event.currentTarget.value = "";
+        }}
+      />
+      <input
+        ref={pdfInputRef}
+        type="file"
+        accept="application/pdf"
+        className="sr-only"
+        aria-label="Attach PDF"
+        onChange={(event) => {
+          insertPdfFileIntoEditor(editor, event.target.files?.[0]);
+          event.currentTarget.value = "";
+        }}
+      />
+
       {readOnly ? null : (
-        <Toolbar editor={editor} panelOpen={panelOpen} onTogglePanel={() => setPanelOpen((value) => !value)} />
+        <Toolbar
+          editor={editor}
+          panelOpen={panelOpen}
+          onTogglePanel={() => setPanelOpen((value) => !value)}
+          onOpenImage={() => imageInputRef.current?.click()}
+          onOpenPdf={() => pdfInputRef.current?.click()}
+          onOpenSketch={() => setSketchOpen(true)}
+          onOpenVoice={() => setVoiceOpen(true)}
+          onOpenNoteLink={() => {
+            setNoteLinkOpenManual((prev) => !prev);
+            setNoteLinkIndex(0);
+          }}
+          className={mobileToolbarOpen ? "is-mobile-open" : ""}
+        />
       )}
       <div className="rich-editor-body">
-        <div className="rich-editor-scroll">
+        <div className="rich-editor-scroll" ref={scrollWrapRef}>
+          {bubblePos && !readOnly ? (
+            <div
+              className="editor-bubble-menu"
+              style={{ top: bubblePos.top, left: bubblePos.left }}
+              role="toolbar"
+              aria-label="Selection formatting"
+              onMouseDown={(event) => event.preventDefault()}
+            >
+              <button
+                type="button"
+                className={editor.isActive("bold") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleBold().run()}
+                aria-label="Bold"
+              >
+                <Bold aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive("italic") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleItalic().run()}
+                aria-label="Italic"
+              >
+                <Italic aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive("underline") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleUnderline().run()}
+                aria-label="Underline"
+              >
+                <UnderlineIcon aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive("strike") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleStrike().run()}
+                aria-label="Strike"
+              >
+                <Strikethrough aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive("highlight") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleHighlight({ color: getLastHighlightColor() }).run()}
+                aria-label="Highlight"
+              >
+                <Highlighter aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className={editor.isActive("code") ? "is-active" : ""}
+                onClick={() => editor.chain().focus().toggleCode().run()}
+                aria-label="Inline code"
+              >
+                <Code aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
+
           {slashMatch && filteredSlashCommands.length > 0 && !readOnly ? (
             <div className="slash-menu" role="listbox" aria-label="Insert block">
               {filteredSlashCommands.map((cmd, idx) => (
@@ -796,15 +1317,114 @@ export function RichEditor({
               ))}
             </div>
           ) : null}
+
+          {(noteLinkMatch || noteLinkOpenManual) && !readOnly ? (
+            <div className="slash-menu note-link-menu" role="listbox" aria-label="Link to note">
+              {noteLinkCandidates.length > 0 ? (
+                noteLinkCandidates.map((item, idx) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="option"
+                    aria-selected={idx === noteLinkIndex}
+                    className={idx === noteLinkIndex ? "slash-menu-item is-active" : "slash-menu-item"}
+                    onMouseDown={(event) => {
+                      event.preventDefault();
+                      insertNoteLink(item);
+                    }}
+                  >
+                    <span>{item.title}</span>
+                    <kbd>Note</kbd>
+                  </button>
+                ))
+              ) : (
+                <div className="slash-menu-empty">No matching notes</div>
+              )}
+            </div>
+          ) : null}
+
           <EditorContent editor={editor} />
         </div>
         {panelOpen && !readOnly ? (
           <NoteHighlightsPanel editor={editor} onClose={() => setPanelOpen(false)} />
         ) : null}
       </div>
+
+      {!readOnly ? (
+        <div className="editor-floating-bar" role="toolbar" aria-label="Quick insert">
+          <button
+            type="button"
+            className={editor.isActive("taskList") ? "is-active" : ""}
+            onClick={() => editor.chain().focus().toggleTaskList().run()}
+            aria-label="Checklist"
+            title="Checklist"
+          >
+            <ListChecks aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => imageInputRef.current?.click()}
+            aria-label="Insert image"
+            title="Insert image"
+          >
+            <ImagePlus aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setSketchOpen(true)}
+            aria-label="Sketch"
+            title="Sketch"
+          >
+            <PenTool aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setVoiceOpen(true)}
+            aria-label="Voice note"
+            title="Voice note"
+          >
+            <Mic aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setNoteLinkOpenManual((prev) => !prev);
+              setNoteLinkIndex(0);
+            }}
+            aria-label="Link note"
+            title="Link note"
+          >
+            <NotebookTabs aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className={mobileToolbarOpen ? "is-active" : ""}
+            onClick={() => setMobileToolbarOpen((prev) => !prev)}
+            aria-label="Toggle formatting bar"
+            title="Formatting"
+          >
+            <SlidersHorizontal aria-hidden="true" />
+          </button>
+        </div>
+      ) : null}
+
       <div className="rich-footer">
         <span>{countWords(editor.getHTML())} words</span>
       </div>
+
+      <SketchModal
+        open={sketchOpen}
+        onClose={() => setSketchOpen(false)}
+        onInsert={(dataUrl) => {
+          editor.chain().focus().setImage({ src: dataUrl, alt: "Sketch" }).run();
+        }}
+      />
+
+      <VoiceRecorderModal
+        open={voiceOpen}
+        onClose={() => setVoiceOpen(false)}
+        onInsert={handleInsertVoice}
+      />
     </div>
   );
 }

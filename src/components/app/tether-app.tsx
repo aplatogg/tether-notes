@@ -43,6 +43,7 @@ import { AuthPanel } from "@/components/auth/auth-panel";
 import { CommandPalette, type ThemeMode } from "@/components/app/command-palette";
 import { NoteEditor } from "@/components/notes/note-editor";
 import { NoteList } from "@/components/notes/note-list";
+import { displayTitle } from "@/lib/notes/model";
 import {
   getSavedBackupDirectoryHandle,
   isTauriDesktop,
@@ -1729,6 +1730,11 @@ async function handleDeleteForever() {
             />
             <NoteEditor
               note={activeDraft}
+              allNotes={notesWithDraft.filter((n) => !n.deletedAt).map((n) => ({ id: n.id, title: displayTitle(n) }))}
+              onOpenNoteById={(targetId) => {
+                const target = notesWithDraft.find((n) => n.id === targetId);
+                if (target) handleSelect(target);
+              }}
               currentUserId={userId}
               isDirty={isDirty}
               isLocalOnly={workspace.syncState.phase === "local-only"}

@@ -3317,3 +3317,465 @@ html[data-theme="dark"] .tag-button {
 
 
 
+
+/* ================= v0.5.0 Apple Notes Polish & Rich Media ================= */
+.note-group {
+  margin-bottom: 14px;
+}
+
+.note-group-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 4px 10px 6px;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.note-group-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  width: 100%;
+  justify-content: space-between;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+.note-group-toggle svg {
+  width: 14px;
+  height: 14px;
+}
+
+.note-group-card {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--rule);
+  border-radius: 14px;
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.note-group-card .note-row {
+  border-radius: 0;
+  border: 0;
+  border-bottom: 1px solid var(--rule);
+}
+
+.note-group-card .note-row:last-child {
+  border-bottom: 0;
+}
+
+.note-row-content {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+}
+
+.note-row-text {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  flex: 1;
+}
+
+.note-row-thumb {
+  width: 52px;
+  height: 52px;
+  flex-shrink: 0;
+  border-radius: 10px;
+  object-fit: cover;
+  border: 1px solid var(--rule);
+  background: var(--surface-soft);
+}
+
+/* Circular Apple Notes-style task checkbox */
+.rich-content ul[data-type="taskList"] > li > label input[type="checkbox"] {
+  appearance: none;
+  -webkit-appearance: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: 1.75px solid var(--control);
+  background: transparent;
+  display: inline-grid;
+  place-content: center;
+  cursor: pointer;
+  transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.rich-content ul[data-type="taskList"] > li > label input[type="checkbox"]:checked {
+  border-color: #d97706;
+  background: #f59e0b;
+}
+
+.rich-content ul[data-type="taskList"] > li > label input[type="checkbox"]:checked::after {
+  content: "";
+  width: 5px;
+  height: 9px;
+  border-right: 2px solid #ffffff;
+  border-bottom: 2px solid #ffffff;
+  transform: rotate(40deg) translate(-0.5px, -1px);
+}
+
+/* Inline [[Note Link]] chip */
+.rich-content a[data-note-link="true"] {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  color: var(--accent);
+  font-weight: 600;
+  text-decoration: none;
+  border: 1px solid color-mix(in srgb, var(--accent) 28%, transparent);
+}
+
+.rich-content a[data-note-link="true"]::before {
+  content: "📄";
+  font-size: 0.85em;
+}
+
+.rich-content a[data-note-link="true"]:hover {
+  filter: brightness(0.96);
+}
+
+/* Selection Bubble Menu */
+.rich-editor-scroll {
+  position: relative;
+}
+
+.editor-bubble-menu {
+  position: absolute;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 4px;
+  border-radius: 999px;
+  border: 1px solid var(--sheet-border);
+  background: color-mix(in srgb, var(--surface) 92%, transparent);
+  backdrop-filter: blur(12px);
+  box-shadow: 0 10px 26px rgba(15, 23, 42, 0.18);
+}
+
+.editor-bubble-menu button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border: 0;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--ink);
+}
+
+.editor-bubble-menu button:hover,
+.editor-bubble-menu button.is-active {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.editor-bubble-menu button svg {
+  width: 14px;
+  height: 14px;
+}
+
+/* Voice Note & PDF Inline Cards */
+.voice-note-card,
+.pdf-inline-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin: 10px 0;
+  padding: 12px 14px;
+  border-radius: 14px;
+  border: 1px solid var(--sheet-border);
+  background: var(--surface-soft);
+}
+
+.voice-note-card-head {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.voice-note-card audio {
+  width: 100%;
+  height: 36px;
+}
+
+.voice-note-transcript {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.pdf-inline-card {
+  flex-direction: row;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pdf-inline-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pdf-inline-card a {
+  flex-shrink: 0;
+  padding: 5px 10px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: #ffffff;
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+/* Sketch & Voice Recorder Modals */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  padding: 16px;
+  background: rgba(9, 14, 16, 0.56);
+  backdrop-filter: blur(6px);
+}
+
+.sketch-modal,
+.voice-modal {
+  width: min(760px, 100%);
+  border-radius: 18px;
+  border: 1px solid var(--sheet-border);
+  background: var(--surface);
+  box-shadow: 0 24px 48px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.voice-modal {
+  width: min(440px, 100%);
+}
+
+.sketch-modal-header,
+.sketch-modal-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--rule);
+}
+
+.sketch-modal-footer {
+  border-bottom: 0;
+  border-top: 1px solid var(--rule);
+  justify-content: flex-end;
+  gap: 8px;
+}
+
+.sketch-modal-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 650;
+}
+
+.sketch-modal-title svg {
+  width: 16px;
+  height: 16px;
+  color: var(--accent);
+}
+
+.sketch-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--rule);
+  flex-wrap: wrap;
+}
+
+.sketch-colors,
+.sketch-sizes,
+.sketch-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.sketch-swatch {
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+}
+
+.sketch-swatch.is-active {
+  border-color: var(--ink);
+  transform: scale(1.12);
+}
+
+.sketch-size-btn {
+  width: 28px;
+  height: 28px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 8px;
+  border: 1px solid var(--rule);
+  background: transparent;
+}
+
+.sketch-size-btn.is-active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.sketch-size-btn span {
+  display: block;
+  border-radius: 999px;
+  background: var(--ink);
+}
+
+.sketch-canvas-wrap {
+  padding: 12px 16px;
+  background: var(--frame);
+}
+
+.sketch-canvas {
+  display: block;
+  width: 100%;
+  height: auto;
+  max-height: 55vh;
+  border-radius: 12px;
+  border: 1px solid var(--sheet-border);
+  background: #ffffff;
+  touch-action: none;
+  cursor: crosshair;
+}
+
+.voice-modal-body {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  padding: 20px 16px;
+}
+
+.voice-timer {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 28px;
+  font-weight: 700;
+}
+
+.voice-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 999px;
+  background: var(--muted);
+}
+
+.voice-timer.is-recording .voice-dot {
+  background: var(--negative);
+  animation: spin 1s ease-in-out infinite;
+}
+
+.voice-record-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.voice-preview-audio {
+  width: 100%;
+}
+
+.voice-transcript-preview {
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--surface-soft);
+  font-size: 12.5px;
+}
+
+.voice-transcript-preview p {
+  margin: 4px 0 0;
+  color: var(--muted);
+}
+
+.slash-menu-empty {
+  padding: 8px 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Mobile Apple Notes Frosted-Glass Bottom Pill Bar */
+.editor-floating-bar {
+  display: none;
+}
+
+@media (max-width: 960px) {
+  .rich-toolbar:not(.is-mobile-open) {
+    display: none;
+  }
+
+  .editor-floating-bar {
+    position: sticky;
+    bottom: calc(10px + env(safe-area-inset-bottom, 0px));
+    z-index: 25;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    align-self: center;
+    margin: 6px auto 8px;
+    padding: 6px 12px;
+    border-radius: 999px;
+    border: 1px solid var(--sheet-border);
+    background: color-mix(in srgb, var(--surface) 84%, transparent);
+    backdrop-filter: blur(14px);
+    box-shadow: 0 10px 28px rgba(15, 23, 42, 0.18);
+  }
+
+  .editor-floating-bar button {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 36px;
+    height: 36px;
+    border: 0;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--ink);
+  }
+
+  .editor-floating-bar button.is-active {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .editor-floating-bar button svg {
+    width: 18px;
+    height: 18px;
+  }
+}

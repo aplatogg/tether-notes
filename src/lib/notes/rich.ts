@@ -99,6 +99,8 @@ const SAFE_HREF_SCHEME = /^(?:https?:|mailto:)/i;
  * shared notes; only inline base64 data URLs and in-app relative paths survive.
  */
 const SAFE_IMG_SRC_SCHEME = /^data:image\/(?:png|jpe?g|gif|webp);base64,/i;
+const SAFE_AUDIO_SRC_SCHEME = /^data:audio\/(?:webm|ogg|mp4|mpeg|wav|aac);base64,/i;
+const SAFE_PDF_HREF_SCHEME = /^data:application\/pdf;base64,/i;
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const PROTOCOL_RELATIVE = /^[/\\]{2}/;
 
@@ -112,12 +114,19 @@ function isSafeHref(value: string): boolean {
   const trimmed = value.trim();
   if (PROTOCOL_RELATIVE.test(trimmed)) return false;
   if (SAFE_HREF_SCHEME.test(trimmed)) return true;
+  if (SAFE_PDF_HREF_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
 
 function isSafeImgSrc(value: string): boolean {
   const trimmed = value.trim();
   if (SAFE_IMG_SRC_SCHEME.test(trimmed)) return true;
+  return isSafeRelativeUrl(trimmed);
+}
+
+function isSafeAudioSrc(value: string): boolean {
+  const trimmed = value.trim();
+  if (SAFE_AUDIO_SRC_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
 
@@ -148,13 +157,18 @@ function ensurePurify(): typeof DOMPurify | null {
     // Hooks run for every sanitizeHtml() call, which is the only path that writes
     // remote HTML into the DOM. They narrow what DOMPurify's allowlist already lets
     // through, rather than replacing it.
-    DOMPurify.addHook("uponSanitizeAttribute", (_node, data) => {
+    DOMPurify.addHook("uponSanitizeAttribute", (node, data) => {
       // DOMPurify's global ALLOWED_URI_REGEXP also vets unrelated attributes, which
       // dropped start="3" and type="checkbox". Scheme checks live here instead.
       if (data.attrName === "href") {
         if (!isSafeHref(data.attrValue)) data.keepAttr = false;
       } else if (data.attrName === "src") {
-        if (!isSafeImgSrc(data.attrValue)) data.keepAttr = false;
+        const tag = (node as Element | null)?.tagName;
+        if (tag === "AUDIO") {
+          if (!isSafeAudioSrc(data.attrValue)) data.keepAttr = false;
+        } else if (!isSafeImgSrc(data.attrValue)) {
+          data.keepAttr = false;
+        }
       }
     });
 
@@ -221,15 +235,17 @@ export function sanitizeHtml(html: string): string {
   return purify.sanitize(html, {
     ALLOWED_TAGS: [
       "p", "h1", "h2", "h3", "h4", "strong", "em", "u", "s", "code", "pre",
-      "ul", "ol", "li", "blockquote", "br", "hr", "a", "img", "mark",
+      "ul", "ol", "li", "blockquote", "br", "hr", "a", "img", "mark", "audio",
       "table", "tbody", "thead", "tr", "th", "td", "colgroup", "col", "span", "div",
-      "label", "input",
+      "label", "input", "details", "summary",
     ],
     // No style and no class: a shared note must not restyle or overlay the page.
     // Links are checked by the hook above; data-* and list attrs stay for the editor.
     ALLOWED_ATTR: [
-      "href", "target", "rel", "src", "alt", "title", "data-type",
-      "data-checked", "data-color", "colspan", "rowspan", "colwidth", "start",
+      "href", "target", "rel", "src", "alt", "title", "controls", "download",
+      "data-type", "data-checked", "data-color", "data-note-link", "data-note-id",
+      "data-pdf-name", "data-pdf-size", "data-pdf-download", "data-duration",
+      "data-transcript", "colspan", "rowspan", "colwidth", "start",
       "type", "disabled",
     ],
   });

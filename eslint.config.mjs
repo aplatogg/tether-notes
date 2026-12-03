@@ -13,5 +13,6 @@ export default defineConfig([
     "next-env.d.ts",
     "src-tauri/target/**",
     "src-tauri/gen/**",
+    "android/**",
   ]),
 ]);

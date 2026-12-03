@@ -6,6 +6,8 @@ import {
   Bell,
   Briefcase,
   CalendarDays,
+  ChevronDown,
+  ChevronRight,
   FileText,
   Folder,
   Lock,
@@ -14,6 +16,7 @@ import {
 } from "lucide-react";
 import { CalendarView } from "@/components/notes/calendar-view";
 import { bodyToPlainText } from "@/lib/notes/rich";
+import { extractFirstThumbnail, groupNotesByTime } from "@/lib/notes/list-groups";
 import { displayTitle } from "@/lib/notes/model";
 import { tagColor } from "@/lib/notes/tags";
 import type { Workspace } from "@/lib/supabase/workspaces";
@@ -136,6 +139,9 @@ export function NoteList({
   const [pickerFor, setPickerFor] = useState<string | null>(null);
   const [pickerValue, setPickerValue] = useState("");
   const [pickerAuto, setPickerAuto] = useState(false);
+  const [pinnedCollapsed, setPinnedCollapsed] = useState(false);
+
+  const groupedNotes = groupNotesByTime(notes, sortMode);
 
   function openPicker(note: Note) {
     setPickerFor(note.id);
@@ -250,153 +256,222 @@ export function NoteList({
             </div>
           ))
         ) : notes.length > 0 ? (
-          notes.map((note) => (
-            <article
-              className={[ "note-row", note.id === selectedId ? "is-selected" : "", note.deletedAt ? "is-deleted" : "" ].filter(Boolean).join(" ")}
-              key={note.id}
-              role="listitem"
-            >
-              <button className="note-row-main" type="button" onClick={() => onSelect(note)}>
-                <span className="note-row-title">
-                   {note.isPinned ? <Pin aria-label="Pinned" /> : null}
-                   {note.lockHash ? <Lock aria-label="Locked" /> : null}
-                   {note.reminderAt ? <Bell aria-label={`Reminder ${new Date(note.reminderAt).toLocaleString()}`} /> : null}
-                   {note.shared ? <UsersRound aria-label={`Shared by ${note.ownerEmail ?? "someone"}`} /> : null}
-                  <span>{displayTitle(note)}</span>
-                </span>
-                <span className="note-row-preview">
-                  {note.lockHash ? "Locked note" : bodyToPlainText(note.body).slice(0, 160) || "No additional text"}
-                </span>
-                <span className="note-row-meta">
-                  {note.folder?.trim() ? (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      className="folder-chip"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onFolderSelect(note.folder!.trim());
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          onFolderSelect(note.folder!.trim());
-                        }
-                      }}
-                    >
-                      <Folder aria-hidden="true" /> {note.folder.trim()}
-                    </span>
-                  ) : null}
-                  {note.shared ? (
-                    <span
-                      role="button"
-                      tabIndex={0}
-                      className="folder-chip share-group-chip"
-                      title="Assign a share group"
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        openPicker(note);
-                      }}
-                      onKeyDown={(event) => {
-                        if (event.key === "Enter" || event.key === " ") {
-                          event.preventDefault();
-                          event.stopPropagation();
-                          openPicker(note);
-                        }
-                      }}
-                    >
-                      <UsersRound aria-hidden="true" /> {note.shareGroup?.trim() || "Group"}
-                    </span>
-                  ) : null}
-                  {note.workspaceId ? (
-                    <span className="folder-chip" title="Workspace">
-                      <Briefcase aria-hidden="true" />
-                      {workspaces.find((w) => w.id === note.workspaceId)?.name ?? "Workspace"}
-                    </span>
-                  ) : null}
-                  <span>{formatUpdatedAt(note.updatedAt)}</span>
-                </span>
-              </button>
-              {note.shared && pickerFor === note.id ? (
-                <form
-                  className="share-group-picker"
-                  onClick={(event) => event.stopPropagation()}
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    onAssignShareGroup(note, pickerValue.trim(), pickerAuto);
-                    setPickerFor(null);
-                  }}
-                >
-                  <input
-                    type="text"
-                    list="share-group-options"
-                    aria-label="Group name"
-                    placeholder="Group name (e.g. Kerja)"
-                    value={pickerValue}
-                    onChange={(event) => setPickerValue(event.target.value)}
-                    autoFocus
-                  />
-                  {note.ownerEmail ? (
-                    <label>
-                      <input
-                        type="checkbox"
-                        checked={pickerAuto}
-                        onChange={(event) => setPickerAuto(event.target.checked)}
-                      />
-                      Auto-group everything from {note.ownerEmail}
-                    </label>
-                  ) : null}
-                  <div className="share-group-picker-actions">
-                    <button type="submit" className="secondary-button">Save</button>
-                    {note.shareGroup?.trim() ? (
-                      <button
-                        type="button"
-                        className="secondary-button"
-                        onClick={() => {
-                          onAssignShareGroup(note, "", false);
-                          setPickerFor(null);
-                        }}
-                      >
-                        Clear
-                      </button>
-                    ) : null}
+          groupedNotes.map((group) => (
+            <section className="note-group" key={group.key}>
+              {group.label ? (
+                <div className="note-group-header">
+                  {group.isPinnedGroup ? (
                     <button
                       type="button"
-                      className="secondary-button"
-                      onClick={() => setPickerFor(null)}
+                      className="note-group-toggle"
+                      onClick={() => setPinnedCollapsed((prev) => !prev)}
+                      aria-expanded={!pinnedCollapsed}
                     >
-                      Cancel
+                      <span>{group.label}</span>
+                      {pinnedCollapsed ? (
+                        <ChevronRight aria-hidden="true" />
+                      ) : (
+                        <ChevronDown aria-hidden="true" />
+                      )}
                     </button>
-                  </div>
-                </form>
+                  ) : (
+                    <span>{group.label}</span>
+                  )}
+                </div>
               ) : null}
-              {note.tags.length > 0 ? (
-                <span className="note-row-tags" aria-label="Tags">
-                  {note.tags.slice(0, 2).map((tag) => {
-                    const swatch = tagColor(tag);
+              {group.isPinnedGroup && pinnedCollapsed ? null : (
+                <div className="note-group-card">
+                  {group.notes.map((note) => {
+                    const thumb = !note.lockHash ? extractFirstThumbnail(note.body) : null;
                     return (
-                      <button
-                        className="tag-button"
-                        key={tag}
-                        type="button"
-                        style={
-                          {
-                            "--tag-bg": swatch.bg,
-                            "--tag-ink": swatch.ink,
-                            "--tag-bg-dark": swatch.darkBg,
-                            "--tag-ink-dark": swatch.darkInk,
-                          } as React.CSSProperties
-                        }
-                        onClick={() => onTagSelect(tag)}
+                      <article
+                        className={[
+                          "note-row",
+                          note.id === selectedId ? "is-selected" : "",
+                          note.deletedAt ? "is-deleted" : "",
+                        ]
+                          .filter(Boolean)
+                          .join(" ")}
+                        key={note.id}
+                        role="listitem"
                       >
-                        #{tag}
-                      </button>
+                        <button
+                          className="note-row-main"
+                          type="button"
+                          onClick={() => onSelect(note)}
+                        >
+                          <div className="note-row-content">
+                            <div className="note-row-text">
+                              <span className="note-row-title">
+                                {note.isPinned ? <Pin aria-label="Pinned" /> : null}
+                                {note.lockHash ? <Lock aria-label="Locked" /> : null}
+                                {note.reminderAt ? (
+                                  <Bell
+                                    aria-label={`Reminder ${new Date(note.reminderAt).toLocaleString()}`}
+                                  />
+                                ) : null}
+                                {note.shared ? (
+                                  <UsersRound
+                                    aria-label={`Shared by ${note.ownerEmail ?? "someone"}`}
+                                  />
+                                ) : null}
+                                <span>{displayTitle(note)}</span>
+                              </span>
+                              <span className="note-row-preview">
+                                {note.lockHash
+                                  ? "Locked note"
+                                  : bodyToPlainText(note.body).slice(0, 160) || "No additional text"}
+                              </span>
+                              <span className="note-row-meta">
+                                {note.folder?.trim() ? (
+                                  <span
+                                    role="button"
+                                    tabIndex={0}
+                                    className="folder-chip"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      onFolderSelect(note.folder!.trim());
+                                    }}
+                                    onKeyDown={(event) => {
+                                      if (event.key === "Enter" || event.key === " ") {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        onFolderSelect(note.folder!.trim());
+                                      }
+                                    }}
+                                  >
+                                    <Folder aria-hidden="true" /> {note.folder.trim()}
+                                  </span>
+                                ) : null}
+                                {note.shared ? (
+                                  <span
+                                    role="button"
+                                    tabIndex={0}
+                                    className="folder-chip share-group-chip"
+                                    title="Assign a share group"
+                                    onClick={(event) => {
+                                      event.stopPropagation();
+                                      openPicker(note);
+                                    }}
+                                    onKeyDown={(event) => {
+                                      if (event.key === "Enter" || event.key === " ") {
+                                        event.preventDefault();
+                                        event.stopPropagation();
+                                        openPicker(note);
+                                      }
+                                    }}
+                                  >
+                                    <UsersRound aria-hidden="true" />{" "}
+                                    {note.shareGroup?.trim() || "Group"}
+                                  </span>
+                                ) : null}
+                                {note.workspaceId ? (
+                                  <span className="folder-chip" title="Workspace">
+                                    <Briefcase aria-hidden="true" />
+                                    {workspaces.find((w) => w.id === note.workspaceId)?.name ??
+                                      "Workspace"}
+                                  </span>
+                                ) : null}
+                                <span>{formatUpdatedAt(note.updatedAt)}</span>
+                              </span>
+                            </div>
+                            {thumb ? (
+                              // eslint-disable-next-line @next/next/no-img-element
+                              <img
+                                className="note-row-thumb"
+                                src={thumb}
+                                alt=""
+                                loading="lazy"
+                              />
+                            ) : null}
+                          </div>
+                        </button>
+                        {note.shared && pickerFor === note.id ? (
+                          <form
+                            className="share-group-picker"
+                            onClick={(event) => event.stopPropagation()}
+                            onSubmit={(event) => {
+                              event.preventDefault();
+                              onAssignShareGroup(note, pickerValue.trim(), pickerAuto);
+                              setPickerFor(null);
+                            }}
+                          >
+                            <input
+                              type="text"
+                              list="share-group-options"
+                              aria-label="Group name"
+                              placeholder="Group name (e.g. Kerja)"
+                              value={pickerValue}
+                              onChange={(event) => setPickerValue(event.target.value)}
+                              autoFocus
+                            />
+                            {note.ownerEmail ? (
+                              <label>
+                                <input
+                                  type="checkbox"
+                                  checked={pickerAuto}
+                                  onChange={(event) => setPickerAuto(event.target.checked)}
+                                />
+                                Auto-group everything from {note.ownerEmail}
+                              </label>
+                            ) : null}
+                            <div className="share-group-picker-actions">
+                              <button type="submit" className="secondary-button">
+                                Save
+                              </button>
+                              {note.shareGroup?.trim() ? (
+                                <button
+                                  type="button"
+                                  className="secondary-button"
+                                  onClick={() => {
+                                    onAssignShareGroup(note, "", false);
+                                    setPickerFor(null);
+                                  }}
+                                >
+                                  Clear
+                                </button>
+                              ) : null}
+                              <button
+                                type="button"
+                                className="secondary-button"
+                                onClick={() => setPickerFor(null)}
+                              >
+                                Cancel
+                              </button>
+                            </div>
+                          </form>
+                        ) : null}
+                        {note.tags.length > 0 ? (
+                          <span className="note-row-tags" aria-label="Tags">
+                            {note.tags.slice(0, 2).map((tag) => {
+                              const swatch = tagColor(tag);
+                              return (
+                                <button
+                                  className="tag-button"
+                                  key={tag}
+                                  type="button"
+                                  style={
+                                    {
+                                      "--tag-bg": swatch.bg,
+                                      "--tag-ink": swatch.ink,
+                                      "--tag-bg-dark": swatch.darkBg,
+                                      "--tag-ink-dark": swatch.darkInk,
+                                    } as React.CSSProperties
+                                  }
+                                  onClick={() => onTagSelect(tag)}
+                                >
+                                  #{tag}
+                                </button>
+                              );
+                            })}
+                          </span>
+                        ) : null}
+                      </article>
                     );
                   })}
-                </span>
-              ) : null}
-            </article>
+                </div>
+              )}
+            </section>
           ))
         ) : (
           <div className="list-empty-state">

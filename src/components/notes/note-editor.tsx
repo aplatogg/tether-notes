@@ -48,8 +48,15 @@ import {
   type NoteGrantEntry,
 } from "@/lib/supabase/share";
 
+interface NoteLinkTarget {
+  id: string;
+  title: string;
+}
+
 interface NoteEditorProps {
   note: Note | null;
+  allNotes?: NoteLinkTarget[];
+  onOpenNoteById?: (id: string) => void;
   currentUserId: string | null;
   isDirty: boolean;
   isLocalOnly: boolean;
@@ -81,6 +88,8 @@ function noteStateLabel(note: Note, isDirty: boolean, isLocalOnly: boolean): str
 
 export function NoteEditor({
   note,
+  allNotes = [],
+  onOpenNoteById,
   currentUserId,
   isDirty,
   isLocalOnly,
@@ -591,6 +600,9 @@ export function NoteEditor({
                   key={note.id}
                   readOnly={note.deletedAt !== null || readOnly}
                   value={displayBody}
+                  allNotes={allNotes}
+                  currentNoteId={note.id}
+                  onOpenNoteById={onOpenNoteById}
                   onChange={handleBodyEdit}
                   onSaveShortcut={onSave}
                 />
