@@ -44,6 +44,192 @@ fn save_local_backup(
     Ok(live_path.to_string_lossy().into_owned())
 }
 
+const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
+
+#[cfg(target_os = "windows")]
+mod win_clipboard {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::thread;
+    use std::time::Duration;
+
+    const CF_UNICODETEXT: u32 = 13;
+    const GMEM_MOVEABLE: u32 = 0x0002;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn OpenClipboard(hwnd_new_owner: isize) -> i32;
+        fn EmptyClipboard() -> i32;
+        fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
+        fn CloseClipboard() -> i32;
+        fn RegisterClipboardFormatW(format_name: *const u16) -> u32;
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
+        fn GlobalLock(mem: *mut c_void) -> *mut c_void;
+        fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
+        if format == 0 {
+            return Err("invalid clipboard format".into());
+        }
+        unsafe {
+            let handle = GlobalAlloc(GMEM_MOVEABLE, bytes.len());
+            if handle.is_null() {
+                return Err("GlobalAlloc failed".into());
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                GlobalFree(handle);
+                return Err("GlobalLock failed".into());
+            }
+            ptr::copy_nonoverlapping(bytes.as_ptr(), ptr as *mut u8, bytes.len());
+            GlobalUnlock(handle);
+            if SetClipboardData(format, handle).is_null() {
+                GlobalFree(handle);
+                return Err(format!("SetClipboardData({format}) failed"));
+            }
+        }
+        Ok(())
+    }
+
+    fn register_format(name: &str) -> u32 {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe { RegisterClipboardFormatW(wide.as_ptr()) }
+    }
+
+    fn to_crlf(text: &str) -> String {
+        let mut out = String::with_capacity(text.len() + 16);
+        let bytes = text.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'\r' {
+                out.push('\r');
+                if i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+                    out.push('\n');
+                    i += 2;
+                    continue;
+                }
+                out.push('\n');
+                i += 1;
+            } else if bytes[i] == b'\n' {
+                out.push_str("\r\n");
+                i += 1;
+            } else {
+                let ch = text[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+        out
+    }
+
+    fn build_cf_html(fragment: &str) -> Vec<u8> {
+        let header_template = "Version:0.9\r\nStartHTML:0000000000\r\nEndHTML:0000000000\r\nStartFragment:0000000000\r\nEndFragment:0000000000\r\n";
+        let prefix = "<html><body>\r\n<!--StartFragment-->";
+        let suffix = "<!--EndFragment-->\r\n</body></html>";
+
+        let start_html = header_template.len();
+        let start_fragment = start_html + prefix.len();
+        let end_fragment = start_fragment + fragment.len();
+        let end_html = end_fragment + suffix.len();
+
+        let header = format!(
+            "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n"
+        );
+
+        let mut payload = Vec::with_capacity(end_html + 1);
+        payload.extend_from_slice(header.as_bytes());
+        payload.extend_from_slice(prefix.as_bytes());
+        payload.extend_from_slice(fragment.as_bytes());
+        payload.extend_from_slice(suffix.as_bytes());
+        payload.push(0);
+        payload
+    }
+
+    pub fn write(hwnd: isize, text: &str, html: Option<&str>) -> Result<(), String> {
+        let mut opened = false;
+        for _ in 0..8 {
+            if unsafe { OpenClipboard(hwnd) } != 0 {
+                opened = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(12));
+        }
+        if !opened {
+            return Err("OpenClipboard failed after retries".into());
+        }
+
+        let result = (|| {
+            if unsafe { EmptyClipboard() } == 0 {
+                return Err("EmptyClipboard failed".into());
+            }
+
+            let normalized = to_crlf(text);
+            let utf16: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+            let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+            set_global_bytes(CF_UNICODETEXT, &utf16_bytes)?;
+
+            if let Some(fragment) = html {
+                if !fragment.trim().is_empty() {
+                    let cf_html = register_format("HTML Format");
+                    if cf_html != 0 {
+                        let cf_html_bytes = build_cf_html(fragment);
+                        let _ = set_global_bytes(cf_html, &cf_html_bytes);
+                    }
+                }
+            }
+
+            // Explicitly allow Windows Clipboard History (Win+V) to record the copy.
+            let allow_dword = 1u32.to_le_bytes();
+            let hist_fmt = register_format("CanIncludeInClipboardHistory");
+            if hist_fmt != 0 {
+                let _ = set_global_bytes(hist_fmt, &allow_dword);
+            }
+            let cloud_fmt = register_format("CanUploadToCloudClipboard");
+            if cloud_fmt != 0 {
+                let _ = set_global_bytes(cloud_fmt, &allow_dword);
+            }
+
+            Ok(())
+        })();
+
+        unsafe {
+            CloseClipboard();
+        }
+        result
+    }
+}
+
+#[tauri::command]
+fn copy_to_clipboard(
+    window: tauri::WebviewWindow,
+    text: String,
+    html: Option<String>,
+) -> Result<(), String> {
+    if text.len() > MAX_CLIPBOARD_BYTES
+        || html.as_ref().is_some_and(|h| h.len() > MAX_CLIPBOARD_BYTES)
+    {
+        return Err("clipboard payload too large".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        win_clipboard::write(hwnd, &text, html.as_deref())
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (window, text, html);
+        Ok(())
+    }
+}
+
 fn toggle_mini(app: &tauri::AppHandle) {
     let Some(window) = app.get_webview_window(MINI_LABEL) else {
         return;
@@ -132,7 +318,7 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![save_local_backup])
+        .invoke_handler(tauri::generate_handler![save_local_backup, copy_to_clipboard])
         .setup(|app| {
             // A failure here must never abort startup: another instance (or another
             // app) may already own the hotkey, which would otherwise force-close.

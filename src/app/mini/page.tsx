@@ -6,6 +6,7 @@ import { ArrowUpRight, Check, LoaderCircle } from "lucide-react";
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
 import { displayTitle } from "@/lib/notes/model";
 import { miniPrefillFromSearch } from "@/lib/notes/mini";
+import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
 import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
@@ -161,6 +162,8 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 export default function MiniPage() {
   const [client, setClient] = useState<SupabaseClient | null | undefined>(undefined);
   const [session, setSession] = useState<Session | null>(null);
+
+  useEffect(() => installDesktopClipboardBridge(), []);
 
   useEffect(() => {
     const activeClient = getSupabaseBrowserClient();

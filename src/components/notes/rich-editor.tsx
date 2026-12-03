@@ -61,6 +61,7 @@ import {
   Undo2,
 } from "lucide-react";
 import { countWords, markdownToHtml } from "@/lib/notes/rich";
+import { copyTextToClipboard } from "@/lib/notes/clipboard";
 
 const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
 const ALLOWED_IMAGE_MIME = /^image\/(?:png|jpe?g|gif|webp)$/i;
@@ -105,12 +106,10 @@ function CopyableCodeBlockView({ node }: NodeViewProps) {
 
   async function handleCopy() {
     const text = node.textContent ?? "";
-    try {
-      await navigator.clipboard.writeText(text);
+    const ok = await copyTextToClipboard(text);
+    if (ok) {
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1400);
-    } catch {
-      // Clipboard blocked in non-secure context
     }
   }
 
@@ -644,7 +643,7 @@ export function RichEditor({
       WordLikeMarks,
       TabKeymap,
       Underline,
-      Link.configure({ openOnClick: false, autolink: true }),
+      Link.configure({ openOnClick: false, autolink: true, linkOnPaste: false }),
       TaskList,
       TaskItem.configure({ nested: true }),
       SafeHighlight.configure({ multicolor: true }),
@@ -660,6 +659,8 @@ export function RichEditor({
     editorProps: {
       attributes: { class: "rich-content", spellcheck: "true" },
       handlePaste: (view, event): boolean => {
+        const plainText = event.clipboardData?.getData("text/plain") ?? "";
+        if (plainText.length > 0) return false;
         const items = Array.from(event.clipboardData?.items ?? []);
         const imageItem = items.find((item) => ALLOWED_IMAGE_MIME.test(item.type));
         if (!imageItem) return false;

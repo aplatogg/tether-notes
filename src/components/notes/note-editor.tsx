@@ -27,6 +27,7 @@ import {
 import { RichEditor } from "@/components/notes/rich-editor";
 import { AiSummaryPanel, AttachmentsPanel, FolderInput, ReminderControl, TagChipsBar, WorkspaceSelect } from "@/components/notes/note-extras";
 import { downloadText, exportNotesJson, noteToMarkdown, noteToTxt } from "@/lib/notes/export";
+import { copyTextToClipboard } from "@/lib/notes/clipboard";
 import {
   createLockSecret,
   decryptLockedBody,
@@ -266,14 +267,7 @@ export function NoteEditor({
     try {
       const token = await createShareLink(client, note.id, note.userId);
       const url = `${window.location.origin}/s?t=${token}`;
-      let copied = false;
-
-      try {
-        await navigator.clipboard.writeText(url);
-        copied = true;
-      } catch {
-        copied = false;
-      }
+      const copied = await copyTextToClipboard(url);
 
       setShare({ url, copied });
     } catch (error) {

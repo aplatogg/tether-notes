@@ -49,6 +49,7 @@ import {
   pickBackupDirectory,
   supportsDirectoryPicker,
 } from "@/lib/notes/local-mirror";
+import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
 import {
   DEFAULT_GROUP,
   collectFolders,
@@ -1933,6 +1934,9 @@ export function TetherApp() {
     () => false,
   );
   const [forceLocalMode, setForceLocalMode] = useState(false);
+
+  useEffect(() => installDesktopClipboardBridge(), []);
+
   const boot = hydrated ? resolveBrowserClient() : { client: null, error: null };
 
   if (!hydrated) {
