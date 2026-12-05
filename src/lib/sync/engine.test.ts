@@ -225,7 +225,7 @@ describe("SyncEngine", () => {
       phase: "error",
       pending: 1,
       attempt: 2,
-      error: "network unavailable",
+      error: '"Release plan": network unavailable',
     });
     expect(states.some(({ phase }) => phase === "syncing")).toBe(true);
   });

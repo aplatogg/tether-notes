@@ -372,7 +372,10 @@ async stop(): Promise<void> {
 
         await this.repository.removeMutation(mutation.noteId, mutation.operationId);
       } catch (error) {
-        firstError ??= error;
+        const title = (mutation.payload.title || "Untitled").trim().slice(0, 48);
+        const detail = errorMessage(error);
+        const labeled = new Error(`"${title}": ${detail}`);
+        firstError ??= labeled;
         await this.repository.markMutationFailed(
           mutation.noteId,
           mutation.operationId,

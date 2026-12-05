@@ -5,12 +5,14 @@ import type { SyncAdapter } from "@/lib/sync/engine";
 
 const timestampSchema = z.iso.datetime({ offset: true });
 
+export const MAX_NOTE_BODY_CHARS = 5_000_000;
+
 const remoteNoteSchema = z
   .object({
     id: z.uuid(),
     user_id: z.uuid(),
     title: z.string().max(500),
-    body: z.string().max(500_000),
+    body: z.string().max(MAX_NOTE_BODY_CHARS),
     tags: z.array(z.string().max(50)).max(20),
     is_pinned: z.boolean(),
     is_archived: z.boolean(),

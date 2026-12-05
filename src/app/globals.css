@@ -2383,6 +2383,10 @@ button:disabled {
 }
 
 .workspace-row > button:first-child {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
   flex: 1;
   min-width: 0;
   min-height: 30px;
@@ -2390,6 +2394,12 @@ button:disabled {
   /* Match .sidebar-tags > button: the row wrapper bypassed that rule, which made
      workspace names render a size larger than every sibling item. */
   font-size: 13px;
+}
+
+.workspace-row > button:first-child > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .workspace-menu {
@@ -3778,4 +3788,34 @@ html[data-theme="dark"] .tag-button {
     width: 18px;
     height: 18px;
   }
+}
+
+.sync-indicator {
+  position: relative;
+}
+
+.sync-error-trigger {
+  border: 0;
+  padding: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-decoration: underline dotted;
+}
+
+.sync-error-popover {
+  position: absolute;
+  top: calc(100% + 8px);
+  right: 0;
+  z-index: 60;
+  width: min(320px, 80vw);
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--sheet-border);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12px;
+  line-height: 1.45;
+  box-shadow: 0 14px 32px rgba(15, 23, 42, 0.2);
+  word-break: break-word;
 }

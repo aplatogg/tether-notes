@@ -131,6 +131,7 @@ interface SyncIndicatorProps {
 }
 
 function SyncIndicator({ state, onRetry }: SyncIndicatorProps) {
+  const [detailsOpen, setDetailsOpen] = useState(false);
   const content = {
     idle: { icon: Database, label: "Starting local storage" },
     "local-only": { icon: Database, label: "Local only" },
@@ -143,21 +144,35 @@ function SyncIndicator({ state, onRetry }: SyncIndicatorProps) {
     error: { icon: CircleAlert, label: "Sync error" },
   }[state.phase];
   const Icon = content.icon;
+  const hasError = state.phase === "error" && Boolean(state.error);
 
   return (
     <div
       className={`sync-indicator sync-${state.phase}`}
       role="status"
       aria-live="polite"
-      title={state.phase === "error" ? state.error : undefined}
+      title={hasError ? state.error : undefined}
     >
       <Icon className={state.phase === "syncing" ? "spin" : undefined} aria-hidden="true" />
-      <span className="sync-label">{content.label}</span>
+      {hasError ? (
+        <button
+          type="button"
+          className="sync-error-trigger"
+          onClick={() => setDetailsOpen((prev) => !prev)}
+          aria-expanded={detailsOpen}
+        >
+          {content.label}
+        </button>
+      ) : (
+        <span className="sync-label">{content.label}</span>
+      )}
       {state.phase === "error" ? (
         <button type="button" onClick={onRetry}>Retry</button>
       ) : null}
-      {state.phase === "error" && state.error ? (
-        <span className="sr-only">Sync failed: {state.error}</span>
+      {hasError && detailsOpen ? (
+        <div className="sync-error-popover" role="alert">
+          {state.error}
+        </div>
       ) : null}
     </div>
   );
