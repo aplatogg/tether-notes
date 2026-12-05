@@ -17,7 +17,7 @@ export const noteSchema = z
     id: z.string().min(1),
     userId: userIdSchema,
     title: z.string().max(500),
-    body: z.string().max(500_000),
+    body: z.string().max(5_000_000),
     tags: z.array(z.string().max(50)).max(20),
     isPinned: z.boolean(),
     isArchived: z.boolean(),
