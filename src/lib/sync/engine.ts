@@ -163,9 +163,13 @@ async stop(): Promise<void> {
         release = await subscribe(
           this.userId,
           async (note) => {
-            await this.repository.mergeRemote(note);
+            const tagged =
+              note.workspaceId && note.userId !== this.userId
+                ? { ...note, sharedFor: this.userId }
+                : note;
+            await this.repository.mergeRemote(tagged);
             await this.refreshPendingState();
-            for (const listener of this.remoteListeners) listener({ type: "note", note });
+            for (const listener of this.remoteListeners) listener({ type: "note", note: tagged });
           },
           (error) => {
             if (this.stopping) return;
@@ -299,11 +303,16 @@ async stop(): Promise<void> {
       return;
     }
 
+    let pulled = false;
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       this.setState({ phase: "syncing", pending, attempt });
 
       try {
-        await this.performSyncCycle();
+        if (!pulled) {
+          await this.pullRemote();
+          pulled = true;
+        }
+        await this.pushOutbox();
         const remaining = (await this.repository.listOutbox(this.userId)).length;
         this.setState({
           phase: "synced",
@@ -337,7 +346,7 @@ async stop(): Promise<void> {
     }
   }
 
-  private async performSyncCycle(): Promise<void> {
+  private async pullRemote(): Promise<void> {
     if (!this.adapter) {
       return;
     }
@@ -349,7 +358,11 @@ async stop(): Promise<void> {
     for (const note of remoteNotes) {
       // Own notes, grant-shared notes (read-only), and workspace notes (collaborative).
       if (note.userId === this.userId || note.shared || note.workspaceId) {
-        await this.repository.mergeRemote(note);
+        const tagged =
+          note.workspaceId && note.userId !== this.userId
+            ? { ...note, sharedFor: this.userId }
+            : note;
+        await this.repository.mergeRemote(tagged);
       }
     }
 
@@ -358,6 +371,12 @@ async stop(): Promise<void> {
       this.userId,
       new Set(remoteNotes.map((note) => note.id)),
     );
+  }
+
+  private async pushOutbox(): Promise<void> {
+    if (!this.adapter) {
+      return;
+    }
 
     const mutations = await this.repository.listOutbox(this.userId);
     let firstError: unknown;

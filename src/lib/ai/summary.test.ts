@@ -55,4 +55,21 @@ describe("ai summary (BYOK)", () => {
       summarizeText({ apiKey: "k", endpoint: "https://x.test/v1", model: "m" }, "   "),
     ).rejects.toThrow("empty");
   });
+
+  test("rejects plaintext public http:// endpoints while allowing localhost http://", async () => {
+    await expect(
+      summarizeText({ apiKey: "sk-x", endpoint: "http://evil.example.com/v1", model: "m" }, "note"),
+    ).rejects.toThrow(/https/i);
+
+    vi.stubGlobal("fetch", async () =>
+      new Response(JSON.stringify({ choices: [{ message: { content: "- local ok" } }] }), {
+        status: 200,
+      }),
+    );
+    const localSummary = await summarizeText(
+      { apiKey: "ollama", endpoint: "http://localhost:11434/v1", model: "llama3" },
+      "note",
+    );
+    expect(localSummary).toBe("- local ok");
+  });
 });

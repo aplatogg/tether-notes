@@ -8,9 +8,32 @@ import { z } from "zod";
 
 const CONFIG_KEY = "tether-ai-config";
 
+function isSafeAiEndpoint(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === "https:") return true;
+    if (parsed.protocol === "http:") {
+      return (
+        parsed.hostname === "localhost" ||
+        parsed.hostname === "127.0.0.1" ||
+        parsed.hostname === "[::1]"
+      );
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
 export const aiConfigSchema = z.object({
   apiKey: z.string().min(1),
-  endpoint: z.string().url().default("https://api.openai.com/v1"),
+  endpoint: z
+    .string()
+    .url()
+    .refine(isSafeAiEndpoint, {
+      message: "Endpoint must use https:// (or http://localhost for local models).",
+    })
+    .default("https://api.openai.com/v1"),
   model: z.string().min(1).default("gpt-4o-mini"),
 });
 
@@ -44,19 +67,25 @@ export async function summarizeText(
   text: string,
   options: SummarizeOptions = {},
 ): Promise<string> {
+  const validConfig = aiConfigSchema.parse(config);
   const maxChars = options.maxChars ?? 20_000;
   const trimmed = text.trim();
   if (!trimmed) throw new Error("The note is empty — nothing to summarize.");
 
-  const endpoint = config.endpoint.replace(/\/+$/u, "");
+  const endpoint = validConfig.endpoint.replace(/\/+$/u, "");
+  const signal =
+    typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
+      ? AbortSignal.timeout(30_000)
+      : undefined;
   const response = await fetch(`${endpoint}/chat/completions`, {
     method: "POST",
+    signal,
     headers: {
       "Content-Type": "application/json",
-      Authorization: `Bearer ${config.apiKey}`,
+      Authorization: `Bearer ${validConfig.apiKey}`,
     },
     body: JSON.stringify({
-      model: config.model,
+      model: validConfig.model,
       messages: [
         {
           role: "system",

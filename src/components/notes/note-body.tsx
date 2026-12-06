@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import {
   parseBlocks,
   parseInline,
@@ -40,8 +40,13 @@ export function NoteBody({ body, onToggleChecklist }: NoteBodyProps) {
     });
   }, [body]);
 
+  const sanitizedHtml = useMemo(
+    () => (isHtmlBody(body) ? sanitizeHtml(body) : ""),
+    [body],
+  );
+
   if (isHtmlBody(body)) {
-    const currentHtml = htmlState ?? sanitizeHtml(body);
+    const currentHtml = htmlState ?? sanitizedHtml;
 
     function handleHtmlClick(event: React.MouseEvent<HTMLDivElement>) {
       const target = event.target as HTMLElement | null;

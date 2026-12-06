@@ -278,6 +278,8 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   const searchInputRef = useRef<HTMLInputElement>(null);
   const accountControlRef = useRef<HTMLDivElement>(null);
   const draftRevision = useRef(0);
+  const autosaveTimerRef = useRef<number | null>(null);
+  const lastFlushedRevisionRef = useRef(-1);
 
   useEffect(() => {
     if (!accountOpen) return;
@@ -504,6 +506,11 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   }, [notesWithDraft]);
 
   async function persistDraft(candidate: Note, revision: number) {
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    lastFlushedRevisionRef.current = revision;
     try {
       const saved = await workspace.saveNote({
         ...candidate,
@@ -530,17 +537,40 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
     const candidate = draft;
     const revision = draftRevision.current;
-    const timeout = window.setTimeout(() => persistAutosave(candidate, revision), 500);
-    return () => window.clearTimeout(timeout);
+    const timeout = window.setTimeout(() => {
+      autosaveTimerRef.current = null;
+      persistAutosave(candidate, revision);
+    }, 500);
+    autosaveTimerRef.current = timeout;
+    return () => {
+      window.clearTimeout(timeout);
+      if (autosaveTimerRef.current === timeout) {
+        autosaveTimerRef.current = null;
+      }
+    };
   }, [draft, isDirty]);
 
-  function flushCurrentDraft() {
+  async function flushCurrentDraft(): Promise<void> {
     if (!activeDraft || !isDirty) return;
-    void persistDraft(activeDraft, draftRevision.current);
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    const revision = draftRevision.current;
+    if (lastFlushedRevisionRef.current === revision) return;
+    await persistDraft(activeDraft, revision);
   }
 
   const flushOnUnload = useEffectEvent(() => {
-    flushCurrentDraft();
+    void flushCurrentDraft();
+  });
+
+  const warnOnBeforeUnload = useEffectEvent((event: BeforeUnloadEvent) => {
+    void flushCurrentDraft();
+    if (isDirty) {
+      event.preventDefault();
+      event.returnValue = "";
+    }
   });
 
   useEffect(() => {
@@ -548,17 +578,17 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
       if (document.visibilityState === "hidden") flushOnUnload();
     };
     window.addEventListener("pagehide", flushOnUnload);
-    window.addEventListener("beforeunload", flushOnUnload);
+    window.addEventListener("beforeunload", warnOnBeforeUnload);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("pagehide", flushOnUnload);
-      window.removeEventListener("beforeunload", flushOnUnload);
+      window.removeEventListener("beforeunload", warnOnBeforeUnload);
       document.removeEventListener("visibilitychange", onVisibility);
     };
   }, []);
 
   async function handleCreate() {
-    flushCurrentDraft();
+    await flushCurrentDraft();
 
     try {
       let note = await workspace.createNote();

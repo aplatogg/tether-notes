@@ -112,12 +112,18 @@ export class NotesRepository {
             .equals(1)
             .filter((note) => note.sharedFor === ownerId)
             .toArray();
-    // Workspace notes are stored under the owner's key but flagged; RLS only
-    // ever delivers workspaces this account belongs to.
+    const ownKey = ownerKeyFor(ownerId);
     const workspaceNotes =
       ownerId === null
         ? []
-        : await this.database.notes.where("workspaceIndex").equals(1).toArray();
+        : await this.database.notes
+            .where("workspaceIndex")
+            .equals(1)
+            .filter(
+              (note) =>
+                note.ownerKey === ownKey || note.sharedFor === ownerId || !note.sharedFor,
+            )
+            .toArray();
 
     // A note can match several buckets (own + workspace, own + shared):
     // dedupe by id so list() never returns it twice.
@@ -521,7 +527,9 @@ export class NotesRepository {
       for (const row of rows) {
         if (remoteIds.has(row.id) || pendingIds.has(row.id)) continue;
         const visibleToUser =
-          row.ownerKey === ownerKey || row.sharedFor === ownerId || row.workspaceIndex === 1;
+          row.ownerKey === ownerKey ||
+          row.sharedFor === ownerId ||
+          (row.workspaceIndex === 1 && !row.sharedFor);
         if (!visibleToUser) continue;
         await this.database.notes.delete(row.id);
         removed += 1;
