@@ -1,4 +1,7 @@
-const ITERATIONS = 150_000;
+const LEGACY_ITERATIONS = 150_000;
+const CURRENT_ITERATIONS = 600_000;
+const MIN_ITERATIONS = 100_000;
+const MAX_ITERATIONS = 2_000_000;
 const KEY_LENGTH = 32;
 const ENCRYPTED_PREFIX = "enc:v1:";
 
@@ -16,6 +19,46 @@ function fromBase64(value: string): Uint8Array {
   return Uint8Array.from(binary, (character) => character.charCodeAt(0));
 }
 
+interface ParsedLockSecret {
+  iterations: number;
+  salt: Uint8Array;
+  expected: Uint8Array;
+}
+
+function parseLockSecret(secret: string): ParsedLockSecret | null {
+  if (typeof secret !== "string" || !secret) return null;
+  const parts = secret.split(":");
+  let iterations: number;
+  let saltPart: string;
+  let hashPart: string;
+
+  if (parts.length === 4 && parts[0] === "v2") {
+    const parsedIter = Number(parts[1]);
+    if (!Number.isInteger(parsedIter) || parsedIter < MIN_ITERATIONS || parsedIter > MAX_ITERATIONS) {
+      return null;
+    }
+    iterations = parsedIter;
+    saltPart = parts[2] ?? "";
+    hashPart = parts[3] ?? "";
+  } else if (parts.length === 2) {
+    iterations = LEGACY_ITERATIONS;
+    saltPart = parts[0] ?? "";
+    hashPart = parts[1] ?? "";
+  } else {
+    return null;
+  }
+
+  if (!saltPart || !hashPart) return null;
+  try {
+    const salt = fromBase64(saltPart);
+    const expected = fromBase64(hashPart);
+    if (salt.length === 0 || expected.length === 0) return null;
+    return { iterations, salt, expected };
+  } catch {
+    return null;
+  }
+}
+
 async function importPinKey(pin: string, usages: KeyUsage[]): Promise<CryptoKey> {
   return crypto.subtle.importKey(
     "raw",
@@ -26,10 +69,10 @@ async function importPinKey(pin: string, usages: KeyUsage[]): Promise<CryptoKey>
   );
 }
 
-async function derive(pin: string, salt: Uint8Array): Promise<Uint8Array> {
+async function derive(pin: string, salt: Uint8Array, iterations: number): Promise<Uint8Array> {
   const key = await importPinKey(pin, ["deriveBits"]);
   const bits = await crypto.subtle.deriveBits(
-    { name: "PBKDF2", salt: salt as unknown as BufferSource, iterations: ITERATIONS, hash: "SHA-256" },
+    { name: "PBKDF2", salt: salt as unknown as BufferSource, iterations, hash: "SHA-256" },
     key,
     KEY_LENGTH * 8,
   );
@@ -39,6 +82,7 @@ async function derive(pin: string, salt: Uint8Array): Promise<Uint8Array> {
 async function deriveAesKey(
   pin: string,
   salt: Uint8Array,
+  iterations: number,
   usages: ("encrypt" | "decrypt")[],
 ): Promise<CryptoKey> {
   // Domain-separated salt for encryption so the AES key is cryptographically
@@ -52,7 +96,7 @@ async function deriveAesKey(
     {
       name: "PBKDF2",
       salt: encSalt as unknown as BufferSource,
-      iterations: ITERATIONS,
+      iterations,
       hash: "SHA-256",
     },
     baseKey,
@@ -62,41 +106,32 @@ async function deriveAesKey(
   );
 }
 
-/** Creates the `salt:hash` string stored with a locked note. */
+/** Creates the `v2:<iterations>:<salt>:<hash>` string stored with a locked note. */
 export async function createLockSecret(pin: string): Promise<string> {
   const salt = crypto.getRandomValues(new Uint8Array(16));
-  const hash = await derive(pin, salt);
-  return `${toBase64(salt)}:${toBase64(hash)}`;
+  const hash = await derive(pin, salt, CURRENT_ITERATIONS);
+  return `v2:${CURRENT_ITERATIONS}:${toBase64(salt)}:${toBase64(hash)}`;
 }
 
 export async function verifyLockPin(pin: string, secret: string): Promise<boolean> {
-  const [saltPart, hashPart] = secret.split(":");
-  if (!saltPart || !hashPart) return false;
+  const parsed = parseLockSecret(secret);
+  if (!parsed) return false;
 
-  let salt: Uint8Array;
-  let expected: Uint8Array;
-  try {
-    salt = fromBase64(saltPart);
-    expected = fromBase64(hashPart);
-  } catch {
-    return false;
-  }
-
-  const hash = await derive(pin, salt);
+  const hash = await derive(pin, parsed.salt, parsed.iterations);
 
   // Constant-time comparison over equal-length byte arrays.
-  if (expected.length !== hash.length) return false;
+  if (parsed.expected.length !== hash.length) return false;
 
   let difference = 0;
-  for (let index = 0; index < expected.length; index += 1) {
-    difference |= expected[index] ^ hash[index];
+  for (let index = 0; index < parsed.expected.length; index += 1) {
+    difference |= parsed.expected[index] ^ hash[index];
   }
 
   return difference === 0;
 }
 
 export function isLockSecret(value: string | null | undefined): boolean {
-  return typeof value === "string" && /^[^:]+:[^:]+$/.test(value);
+  return typeof value === "string" && parseLockSecret(value) !== null;
 }
 
 /** True when a note body carries an AES-256-GCM encrypted payload. */
@@ -106,17 +141,16 @@ export function isEncryptedBody(body: string | null | undefined): boolean {
 
 /**
  * Encrypts a plaintext note body with AES-256-GCM using a key derived from the
- * user's PIN and the salt inside `lockSecret`. Returns `enc:v1:<iv>:<ciphertext>`.
+ * user's PIN and the salt/iteration count inside `lockSecret`. Returns `enc:v1:<iv>:<ciphertext>`.
  */
 export async function encryptLockedBody(
   plaintext: string,
   pin: string,
   lockSecret: string,
 ): Promise<string> {
-  const [saltPart] = lockSecret.split(":");
-  if (!saltPart) throw new Error("Invalid lock secret");
-  const salt = fromBase64(saltPart);
-  const key = await deriveAesKey(pin, salt, ["encrypt"]);
+  const parsed = parseLockSecret(lockSecret);
+  if (!parsed) throw new Error("Invalid lock secret");
+  const key = await deriveAesKey(pin, parsed.salt, parsed.iterations, ["encrypt"]);
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encoded = new TextEncoder().encode(plaintext);
   const cipherBuffer = await crypto.subtle.encrypt(
@@ -142,18 +176,17 @@ export async function decryptLockedBody(
     return ok ? body : null;
   }
 
-  const [saltPart] = lockSecret.split(":");
-  if (!saltPart) return null;
+  const parsed = parseLockSecret(lockSecret);
+  if (!parsed) return null;
 
   const payload = body.slice(ENCRYPTED_PREFIX.length);
   const [ivPart, cipherPart] = payload.split(":");
   if (!ivPart || !cipherPart) return null;
 
   try {
-    const salt = fromBase64(saltPart);
     const iv = fromBase64(ivPart);
     const ciphertext = fromBase64(cipherPart);
-    const key = await deriveAesKey(pin, salt, ["decrypt"]);
+    const key = await deriveAesKey(pin, parsed.salt, parsed.iterations, ["decrypt"]);
     const plainBuffer = await crypto.subtle.decrypt(
       { name: "AES-GCM", iv: iv as unknown as BufferSource },
       key,

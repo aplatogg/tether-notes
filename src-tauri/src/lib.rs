@@ -4,6 +4,7 @@ use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut,
 
 const MAIN_LABEL: &str = "main";
 const MINI_LABEL: &str = "mini";
+const MAX_LOCAL_BACKUP_BYTES: usize = 50 * 1024 * 1024;
 
 #[tauri::command]
 fn save_local_backup(
@@ -11,6 +12,12 @@ fn save_local_backup(
     payload: String,
     date_stamp: Option<String>,
 ) -> Result<String, String> {
+    if payload.len() > MAX_LOCAL_BACKUP_BYTES {
+        return Err(format!(
+            "backup payload exceeds maximum size ({} bytes)",
+            MAX_LOCAL_BACKUP_BYTES
+        ));
+    }
     // Resolves to %LOCALAPPDATA%\com.tethernotes.app\backups on Windows (C:\Users\<User>\AppData\Local\com.tethernotes.app\backups)
     let base_dir = app
         .path()
