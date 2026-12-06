@@ -84,4 +84,32 @@ describe("export/import JSON round-trip", () => {
     expect(fromTxt.title).toBe("quick-note");
     expect(fromTxt.body).toBe("Line one\nLine two");
   });
+
+  test("strips unknown/foreign fields on JSON import and escapes parentheses/brackets in Markdown", () => {
+    const bundle = JSON.stringify({
+      app: "tether-notes",
+      version: 1,
+      exportedAt: "2026-12-07T00:00:00.000Z",
+      notes: [
+        {
+          ...makeNote(),
+          unknownExtra: "should-strip",
+          workspaceId: "00000000-0000-0000-0000-000000000099",
+          shared: true,
+        },
+      ],
+    });
+    const [imported] = parseImportJson(bundle);
+    expect("unknownExtra" in imported).toBe(false);
+    expect(imported.workspaceId).toBeUndefined();
+    expect(imported.shared).toBeUndefined();
+
+    const md = noteToMarkdown(
+      makeNote({
+        body: '<p><a href="https://en.wikipedia.org/wiki/Rust_(programming_language)">Rust</a> <img src="https://example.com/a(1).png" alt="chart [v1]"></p>',
+      }),
+    );
+    expect(md).toContain("[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)");
+    expect(md).toContain("![chart \\[v1\\]](https://example.com/a%281%29.png)");
+  });
 });

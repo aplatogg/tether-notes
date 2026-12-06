@@ -1,4 +1,4 @@
-const STATIC_CACHE = "tether-static-v4";
+const STATIC_CACHE = "tether-static-v5";
 const APP_SHELL = ["/", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -26,6 +26,8 @@ function bypassCache(request, url) {
     request.method !== "GET" ||
     url.origin !== self.location.origin ||
     url.pathname === "/sw.js" ||
+    url.pathname === "/s" ||
+    url.pathname.startsWith("/s/") ||
     url.pathname.startsWith("/api/") ||
     url.pathname.startsWith("/rest/v1/") ||
     url.pathname.startsWith("/auth/v1/") ||
@@ -37,10 +39,11 @@ function bypassCache(request, url) {
 
 async function networkFirstNavigation(request) {
   const cache = await caches.open(STATIC_CACHE);
+  const hasQuery = Boolean(new URL(request.url).search);
 
   try {
     const response = await fetch(request);
-    if (response.ok) await cache.put(request, response.clone());
+    if (response.ok && !hasQuery) await cache.put(request, response.clone());
     return response;
   } catch {
     return (await cache.match(request)) || (await cache.match("/offline"));

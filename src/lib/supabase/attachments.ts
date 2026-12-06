@@ -62,6 +62,24 @@ function sanitizeFileName(name: string): string {
   return cleaned || "file";
 }
 
+const ACTIVE_MIME_RE = /(?:html|svg|xml|javascript|ecmascript)/i;
+const ACTIVE_EXT_RE = /\.(?:html?|svg|xhtml|xml|m?js)$/i;
+
+/**
+ * Forces active web document MIME types (`text/html`, `image/svg+xml`, etc.) to
+ * `application/octet-stream` so opening a signed storage URL cannot execute scripts
+ * on the storage origin.
+ */
+export function safeAttachmentMime(
+  rawMime: string | null | undefined,
+  fileName?: string,
+): string {
+  const base = String(rawMime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base || ACTIVE_MIME_RE.test(base)) return "application/octet-stream";
+  if (fileName && ACTIVE_EXT_RE.test(fileName.trim())) return "application/octet-stream";
+  return base;
+}
+
 /**
  * Attaching writes carry a note_attachments INSERT, whose policy requires the
  * note to be yours or in a workspace you belong to. Checking with this SELECT
@@ -99,11 +117,12 @@ export async function uploadAttachment(
   // the caller (not the note owner): a workspace member attaching to someone
   // else's note must upload under their own uid.
   const safeName = sanitizeFileName(fileName);
+  const contentType = safeAttachmentMime(file.type, safeName);
   const path = `${uploaderId}/${noteId}/${globalThis.crypto.randomUUID()}-${safeName}`;
 
   const { error: uploadError } = await client.storage
     .from(BUCKET)
-    .upload(path, file, { contentType: file.type || "application/octet-stream", upsert: false });
+    .upload(path, file, { contentType, upsert: false });
 
   if (uploadError) throw new Error(uploadError.message);
 
@@ -114,7 +133,7 @@ export async function uploadAttachment(
       user_id: uploaderId,
       path,
       name: safeName,
-      mime: file.type || "application/octet-stream",
+      mime: contentType,
       size_bytes: file.size,
     })
     .select("id,note_id,path,name,mime,size_bytes,created_at")

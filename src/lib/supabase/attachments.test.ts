@@ -1,5 +1,9 @@
 import { describe, expect, test, vi } from "vitest";
-import { MAX_ATTACHMENT_BYTES, uploadAttachment } from "./attachments";
+import {
+  MAX_ATTACHMENT_BYTES,
+  safeAttachmentMime,
+  uploadAttachment,
+} from "./attachments";
 
 function makeClient(options: { note: { id: string } | null; insertError?: { message: string } | null }) {
   const upload = vi.fn().mockResolvedValue({ error: null });
@@ -97,5 +101,23 @@ describe("uploadAttachment", () => {
     ).rejects.toThrow(/orphan cleanup failed: storage denied/);
     expect(upload).toHaveBeenCalledOnce();
     expect(remove).toHaveBeenCalledOnce();
+  });
+
+  test("downgrades active HTML/SVG/JS attachment MIME types to octet-stream", async () => {
+    expect(safeAttachmentMime("text/html; charset=utf-8", "evil.html")).toBe(
+      "application/octet-stream",
+    );
+    expect(safeAttachmentMime("image/svg+xml", "logo.svg")).toBe("application/octet-stream");
+    expect(safeAttachmentMime("text/plain", "payload.svg")).toBe("application/octet-stream");
+    expect(safeAttachmentMime("image/png", "photo.png")).toBe("image/png");
+    expect(safeAttachmentMime("application/pdf", "doc.pdf")).toBe("application/pdf");
+
+    const { client, upload, insert } = makeClient({ note: { id: "n" } });
+    const htmlBlob = new Blob(["<script>alert(1)</script>"], { type: "text/html" });
+    await uploadAttachment(client as never, "n", "u", htmlBlob, "x.html");
+    const uploadOpts = upload.mock.calls[0][2] as { contentType: string };
+    expect(uploadOpts.contentType).toBe("application/octet-stream");
+    const row = insert.mock.calls[0][0] as { mime: string };
+    expect(row.mime).toBe("application/octet-stream");
   });
 });

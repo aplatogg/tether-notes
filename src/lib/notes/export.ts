@@ -37,12 +37,20 @@ export function htmlToMarkdown(html: string): string {
           case "code":
             return void (out += `\`${inner}\``);
           case "a": {
-            const href = node.getAttribute("href") ?? "";
+            const href = (node.getAttribute("href") ?? "")
+              .replace(/[\r\n]/gu, "")
+              .replace(/\(/gu, "%28")
+              .replace(/\)/gu, "%29");
             return void (out += href ? `[${inner}](${href})` : inner);
           }
           case "img": {
-            const src = node.getAttribute("src") ?? "";
-            const alt = node.getAttribute("alt") ?? "image";
+            const src = (node.getAttribute("src") ?? "")
+              .replace(/[\r\n]/gu, "")
+              .replace(/\(/gu, "%28")
+              .replace(/\)/gu, "%29");
+            const alt = (node.getAttribute("alt") ?? "image")
+              .replace(/[\r\n]+/gu, " ")
+              .replace(/([[\]])/gu, "\\$1");
             return void (out += `![${alt}](${src})`);
           }
           case "br":
@@ -137,7 +145,7 @@ const importNoteSchema = z
     updatedAt: z.string(),
     syncStatus: z.enum(["local", "pending", "synced", "error"]).optional(),
   })
-  .passthrough();
+  .strip();
 
 export function exportNotesJson(notes: readonly Note[]): string {
   return JSON.stringify(
