@@ -52,7 +52,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
       const prefill = miniPrefillFromSearch(window.location.search);
       if (prefill.text) {
         setText(prefill.text);
-        autoSaveRef.current = prefill.autoSave;
+        autoSaveRef.current = prefill.autoSave && isTauri();
       }
     });
   }, []);
@@ -61,7 +61,9 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
     textareaRef.current?.focus();
   }, []);
 
-  const recent = (workspace.notes ?? []).slice(0, 3);
+  const recent = (workspace.notes ?? [])
+    .filter((note) => !note.deletedAt && !note.lockHash && (!note.shared || Boolean(note.workspaceId)))
+    .slice(0, 3);
 
   async function save(noteId?: string) {
     const value = text.trim();
@@ -75,7 +77,14 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 
       if (noteId) {
         const existing = workspace.notes?.find((note) => note.id === noteId);
-        if (existing) await workspace.saveNote({ ...existing, title, body });
+        if (
+          existing &&
+          !existing.deletedAt &&
+          !existing.lockHash &&
+          (!existing.shared || Boolean(existing.workspaceId))
+        ) {
+          await workspace.saveNote({ ...existing, title, body });
+        }
       } else {
         const draft = await workspace.createNote();
         await workspace.saveNote({ ...draft, title, body });
