@@ -633,7 +633,7 @@ export function NoteEditor({
                   <button className="icon-button" type="button" onClick={onToggleArchive} aria-label={note.isArchived ? "Restore note" : "Archive note"} title={note.isArchived ? "Restore" : "Archive"} disabled={isTrashed}>
                     {note.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
                   </button>
-                  <button className="icon-button danger-button" type="button" onClick={onDelete} aria-label="Delete note" title="Delete">
+                  <button className="icon-button danger-button" type="button" onClick={onDelete} aria-label="Delete note" title="Delete" disabled={isTrashed}>
                     <Trash2 aria-hidden="true" />
                   </button>
                 </>
@@ -663,7 +663,9 @@ export function NoteEditor({
           {note.isArchived ? (
             <div className="archive-notice">
               This note is archived.
-              <button type="button" onClick={onToggleArchive}>Restore</button>
+              {readOnly || isTrashed ? null : (
+                <button type="button" onClick={onToggleArchive}>Restore</button>
+              )}
             </div>
           ) : null}
 

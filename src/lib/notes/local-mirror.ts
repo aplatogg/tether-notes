@@ -117,7 +117,10 @@ async function saveBackupDirectoryHandle(handle: DirectoryHandleLike | null): Pr
   });
 }
 
-export async function pickBackupDirectory(notes?: Note[]): Promise<string | null> {
+export async function pickBackupDirectory(
+  notes?: Note[],
+  userId?: string | null,
+): Promise<string | null> {
   if (!supportsDirectoryPicker()) return null;
   const w = window as WindowWithMirrorApis;
   const handle = await w.showDirectoryPicker?.({
@@ -128,7 +131,7 @@ export async function pickBackupDirectory(notes?: Note[]): Promise<string | null
   if (!handle) return null;
   await saveBackupDirectoryHandle(handle);
   if (notes && notes.length > 0) {
-    await mirrorNotesToLocalDisk(notes);
+    await mirrorNotesToLocalDisk(notes, userId);
   }
   return handle.name;
 }

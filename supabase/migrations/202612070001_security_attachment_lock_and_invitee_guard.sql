@@ -33,8 +33,10 @@ create policy attachments_select on public.note_attachments for select
     or exists (
       select 1 from public.notes n
       where n.id = note_attachments.note_id
-        and n.workspace_id is not null
-        and public.is_workspace_member(n.workspace_id)
+        and (
+          n.user_id = (select auth.uid())
+          or (n.workspace_id is not null and public.is_workspace_member(n.workspace_id))
+        )
     )
   );
 
@@ -54,8 +56,10 @@ create policy "attachments grantee read" on storage.objects for select
         from public.note_attachments a
         join public.notes n on n.id = a.note_id
         where a.path = objects.name
-          and n.workspace_id is not null
-          and public.is_workspace_member(n.workspace_id)
+          and (
+            n.user_id = (select auth.uid())
+            or (n.workspace_id is not null and public.is_workspace_member(n.workspace_id))
+          )
       )
     )
   );

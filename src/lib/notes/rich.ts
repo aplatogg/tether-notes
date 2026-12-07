@@ -106,15 +106,20 @@ const SAFE_AUDIO_SRC_SCHEME = /^data:audio\/(?:webm|ogg|mp4|mpeg|wav|aac);base64
 const SAFE_PDF_HREF_SCHEME = /^data:application\/pdf;base64,/i;
 const HAS_SCHEME = /^[a-z][a-z0-9+.-]*:/i;
 const PROTOCOL_RELATIVE = /^[/\\]{2}/;
+// Reject ASCII C0/DEL control chars so leading/embedded \x01 or \t cannot
+// disguise `https:` or `//evil.com` as a relative URL before browser normalization.
+const HAS_CONTROL_CHARS = /[\u0000-\u001f\u007f]/;
 
 function isSafeRelativeUrl(trimmed: string): boolean {
   if (!trimmed) return false;
+  if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   if (PROTOCOL_RELATIVE.test(trimmed)) return false;
   return !HAS_SCHEME.test(trimmed);
 }
 
 export function isSafeHref(value: string): boolean {
   const trimmed = value.trim();
+  if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   if (PROTOCOL_RELATIVE.test(trimmed)) return false;
   if (SAFE_HREF_SCHEME.test(trimmed)) return true;
   if (SAFE_PDF_HREF_SCHEME.test(trimmed)) return true;
@@ -123,17 +128,20 @@ export function isSafeHref(value: string): boolean {
 
 export function isSafePdfHref(value: string): boolean {
   const trimmed = value.trim();
+  if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   return SAFE_PDF_HREF_SCHEME.test(trimmed);
 }
 
 export function isSafeImgSrc(value: string): boolean {
   const trimmed = value.trim();
+  if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   if (SAFE_IMG_SRC_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
 
 export function isSafeAudioSrc(value: string): boolean {
   const trimmed = value.trim();
+  if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   if (SAFE_AUDIO_SRC_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
@@ -223,8 +231,11 @@ function ensurePurify(): typeof DOMPurify | null {
       if (element.tagName === "A") {
         element.setAttribute("rel", "noopener noreferrer nofollow ugc");
         const href = (element.getAttribute("href") ?? "").trim();
-        // Relative links stay in-app; external ones open in a new tab safely.
-        if (/^(?:https?:|mailto:)/i.test(href)) {
+        if (HAS_CONTROL_CHARS.test(href)) {
+          element.removeAttribute("href");
+          element.removeAttribute("target");
+        } else if (/^(?:https?:|mailto:)/i.test(href)) {
+          // Relative links stay in-app; external ones open in a new tab safely.
           element.setAttribute("target", "_blank");
         } else {
           element.removeAttribute("target");

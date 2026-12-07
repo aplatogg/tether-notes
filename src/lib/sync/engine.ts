@@ -73,6 +73,7 @@ private readonly now: () => string;
   private releaseSubscription: (() => void | Promise<void>) | null = null;
   private subscriptionInFlight: Promise<void> | null = null;
   private stopping = false;
+  private stopped = false;
   private active = false;
   private runToken = 0;
   private resyncNeeded = false;
@@ -125,6 +126,7 @@ this.isOnline =
   }
 
 async start(): Promise<void> {
+    this.stopped = false;
     this.active = true;
     const token = ++this.runToken;
     await this.sync();
@@ -141,6 +143,7 @@ async start(): Promise<void> {
   }
 
 async stop(): Promise<void> {
+    this.stopped = true;
     this.active = false;
     this.runToken += 1;
     this.resyncNeeded = false;
@@ -308,7 +311,7 @@ async stop(): Promise<void> {
       do {
         this.resyncNeeded = false;
         await this.runSync();
-      } while (this.resyncNeeded && !this.stopping);
+      } while (this.resyncNeeded && !this.stopped && !this.stopping);
     };
 
     this.syncPromise = run().finally(() => {
@@ -319,7 +322,11 @@ async stop(): Promise<void> {
   }
 
   private async runSync(): Promise<void> {
+    const token = this.runToken;
+    const isCancelled = () => this.stopped || this.stopping || token !== this.runToken;
+    if (isCancelled()) return;
     const pending = (await this.repository.listOutbox(this.userId)).length;
+    if (isCancelled()) return;
 
     if (!this.adapter) {
       this.setState({ phase: "local-only", pending, attempt: 0 });
@@ -337,10 +344,12 @@ async stop(): Promise<void> {
 
       try {
         if (!pulled) {
-          await this.pullRemote();
+          await this.pullRemote(token);
+          if (isCancelled()) return;
           pulled = true;
         }
         await this.pushOutbox();
+        if (isCancelled()) return;
         const remaining = (await this.repository.listOutbox(this.userId)).length;
         this.setState({
           phase: "synced",
@@ -370,16 +379,20 @@ async stop(): Promise<void> {
           error: message,
         });
         await this.sleep(this.retryDelayMs(attempt));
+        if (isCancelled()) return;
       }
     }
   }
 
-  private async pullRemote(): Promise<void> {
-    if (!this.adapter) {
+  private async pullRemote(token = this.runToken): Promise<void> {
+    if (!this.adapter || this.stopped || this.stopping || token !== this.runToken) {
       return;
     }
 
     const remoteNotes = await this.adapter.pull(this.userId);
+    if (this.stopped || this.stopping || token !== this.runToken) {
+      return;
+    }
     const taggedNotes = remoteNotes.map((note) =>
       note.workspaceId && note.userId !== this.userId
         ? { ...note, sharedFor: this.userId }

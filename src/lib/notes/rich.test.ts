@@ -203,4 +203,14 @@ describe("sanitizeHtml hardening", () => {
     expect(markdownToHtml("<a is smaller than b")).toContain("&lt;a is smaller than b");
     expect(isHtmlBody("<p>Real HTML</p>")).toBe(true);
   });
+
+  it("blocks control-character URL sanitizer bypasses in href and src", () => {
+    const clean = sanitizeHtml(
+      '<p><img src="\u0001https://evil.supabase.co/track.png"><img src="ht\ttps://evil.supabase.co/track2.png"><a href="\u0001//evil.example/phish">x</a></p>',
+    );
+    expect(clean).not.toContain("evil.supabase.co");
+    expect(clean).not.toContain("evil.example");
+    expect(clean).not.toContain("src=");
+    expect(clean).not.toContain("href=");
+  });
 });

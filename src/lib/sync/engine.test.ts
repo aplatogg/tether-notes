@@ -634,6 +634,31 @@ describe("SyncEngine", () => {
     expect(softDelete).toHaveBeenCalledTimes(1);
     expect(await repository.listOutbox(USER_ID)).toEqual([]);
   });
+
+  test("does not write pulled notes back to IndexedDB if stop() is called while pull is in flight", async () => {
+    let resolvePull!: (notes: Note[]) => void;
+    const pull = vi.fn(
+      () =>
+        new Promise<Note[]>((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    const syncPromise = engine.sync();
+    await vi.waitFor(() => expect(pull).toHaveBeenCalledTimes(1));
+    await engine.stop();
+    await repository.clearUserData(USER_ID);
+    resolvePull([makeNote({ id: "should-not-resurrect", syncStatus: "synced" })]);
+    await syncPromise;
+
+    expect(await repository.get("should-not-resurrect")).toBeUndefined();
+  });
 });
 
 function flush(): Promise<void> {

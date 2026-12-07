@@ -187,21 +187,16 @@ export function useNotesWorkspace(
         if (pulled) applyPulled(pulled);
       }
     });
-    const handleConnectionChange = () => void engine.sync();
     const handleFocus = () => void engine.sync();
     // Realtime arrivals are applied in place; no extra pull needed.
     const offRemote = engine.onRemote((event) => applyRemoteEvent(event));
 
-    window.addEventListener("online", handleConnectionChange);
-    window.addEventListener("offline", handleConnectionChange);
     window.addEventListener("focus", handleFocus);
     void engine.start();
 
     return () => {
       unsubscribe();
       offRemote();
-      window.removeEventListener("online", handleConnectionChange);
-      window.removeEventListener("offline", handleConnectionChange);
       window.removeEventListener("focus", handleFocus);
       engineRef.current = null;
       setServerNotes(null);

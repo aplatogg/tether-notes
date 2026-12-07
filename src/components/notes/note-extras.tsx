@@ -44,7 +44,16 @@ export function ReminderControl({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
   const value = note.reminderAt ? toLocalInput(note.reminderAt) : "";
+
+  useEffect(() => {
+    const input = inputRef.current;
+    if (!input) return;
+    if (document.activeElement !== input && input.value !== value) {
+      input.value = value;
+    }
+  }, [value, open]);
 
   useEffect(() => {
     if (!open) return;
@@ -74,7 +83,8 @@ export function ReminderControl({
         <div className="reminder-popover" role="dialog" aria-label="Reminder">
           <label htmlFor="reminder-at">Remind me at</label>
           <input
-            key={`${note.id}:${note.reminderAt ?? ""}`}
+            ref={inputRef}
+            key={note.id}
             id="reminder-at"
             type="datetime-local"
             defaultValue={value}
@@ -95,7 +105,14 @@ export function ReminderControl({
             }}
           />
           {note.reminderAt ? (
-            <button type="button" className="danger-link" onClick={() => onChange({ reminderAt: null })}>
+            <button
+              type="button"
+              className="danger-link"
+              onClick={() => {
+                if (inputRef.current) inputRef.current.value = "";
+                onChange({ reminderAt: null });
+              }}
+            >
               Clear reminder
             </button>
           ) : null}

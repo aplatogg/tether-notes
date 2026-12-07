@@ -888,6 +888,7 @@ async function handleDeleteForever() {
 
   async function openMembersDialog(ws: Workspace) {
     if (!client) return;
+    setConfirmDeleteWs(false);
     setMembersDialog(ws);
     setInviteEmail("");
     setWorkspaceError(null);
@@ -1008,6 +1009,7 @@ async function handleDeleteForever() {
   function handleShareGroupSelect(group: string) {
     void flushCurrentDraft();
     setSelectedShareGroup(group || null);
+    setSelectedWorkspace(null);
     setSelectedFolder(null);
     setFolderCleared(true);
     setSelectedTag(null);
@@ -1158,6 +1160,7 @@ async function handleDeleteForever() {
         setPaletteOpen(false);
         setAccountOpen(false);
         setMembersDialog(null);
+        setConfirmDeleteWs(false);
         setWsMenu(null);
         return;
       }
@@ -1253,6 +1256,12 @@ async function handleDeleteForever() {
                 +
               </button>
             </p>
+            {workspaceError && !membersDialog ? (
+              <div className="storage-error" role="alert">
+                <span>{workspaceError}</span>
+                <button type="button" onClick={() => setWorkspaceError(null)}>Dismiss</button>
+              </div>
+            ) : null}
             {creatingWorkspace ? (
               <form
                 className="new-group-form"
@@ -1750,7 +1759,7 @@ async function handleDeleteForever() {
                   <button
                     type="button"
                     onClick={() => {
-                      void pickBackupDirectory(notesWithDraft)
+                      void pickBackupDirectory(notesWithDraft, userId)
                         .then((picked) => {
                           if (picked) setBackupFolderName(picked);
                         })

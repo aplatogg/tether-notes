@@ -264,6 +264,9 @@ fn copy_to_clipboard(
 }
 
 fn toggle_mini(app: &tauri::AppHandle) {
+    if app.get_webview_window(MINI_LABEL).is_none() {
+        let _ = create_mini_window(app);
+    }
     let Some(window) = app.get_webview_window(MINI_LABEL) else {
         return;
     };
@@ -328,11 +331,17 @@ pub fn run() {
             show_or_create_main_window(app);
         }))
         .on_window_event(|window, event| {
-            // Closing the main window must exit the app cleanly; otherwise the
-            // hidden quick-capture ("mini") window keeps the process alive with
-            // no visible window and blocks future launches via single-instance.
-            if window.label() == MAIN_LABEL && matches!(event, WindowEvent::CloseRequested { .. }) {
-                window.app_handle().exit(0);
+            if matches!(event, WindowEvent::CloseRequested { .. }) {
+                if window.label() == MAIN_LABEL {
+                    // Closing the main window must exit the app cleanly; otherwise the
+                    // hidden quick-capture ("mini") window keeps the process alive.
+                    window.app_handle().exit(0);
+                } else if window.label() == MINI_LABEL {
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window.hide();
+                    }
+                }
             }
         })
         .plugin(

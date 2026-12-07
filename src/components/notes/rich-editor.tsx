@@ -1119,7 +1119,7 @@ export function RichEditor({
     if (!noteLinkOpenManual) return;
     const closeOnOutside = (event: MouseEvent) => {
       const target = event.target as Element | null;
-      if (target?.closest('.note-link-menu, [aria-label="Link note"]')) return;
+      if (target?.closest('.note-link-menu, [aria-label^="Link note"]')) return;
       setNoteLinkOpenManual(false);
     };
     document.addEventListener("mousedown", closeOnOutside);
@@ -1139,11 +1139,15 @@ export function RichEditor({
       const inTextControl =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
-      const activeNotePicker =
-        (noteLinkMatch || noteLinkOpenManual) &&
-        noteLinkCandidates.length > 0 &&
-        !inTextControl &&
-        (editor.isFocused || noteLinkOpenManual);
+      const pickerOpen = (noteLinkMatch || noteLinkOpenManual) && !inTextControl && (editor.isFocused || noteLinkOpenManual);
+      if (pickerOpen && event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setNoteLinkMatch(null);
+        setNoteLinkOpenManual(false);
+        return;
+      }
+      const activeNotePicker = pickerOpen && noteLinkCandidates.length > 0;
       if (activeNotePicker) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
