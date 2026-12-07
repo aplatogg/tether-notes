@@ -644,4 +644,17 @@ describe("NotesRepository", () => {
     expect(await repository.get("ws-user1")).toBeDefined();
     expect(await repository.get("ws-user2-collab")).toBeUndefined();
   });
+
+  test("localSoftDelete and localUpsert with actorUserId self-heal sharedFor and queue under actorUserId", async () => {
+    const wsId = "90b40e54-7493-484e-b43c-bc61395c74de";
+    await repository.applyRemoteUpsert(
+      makeNote({ id: "ws-foreign-stale", userId: "owner-A", sharedFor: null, workspaceId: wsId }),
+    );
+
+    const deleted = await repository.localSoftDelete("ws-foreign-stale", "member-B");
+    expect(deleted.sharedFor).toBe("member-B");
+    expect(deleted.deletedAt).not.toBeNull();
+    expect((await repository.listOutbox("member-B")).map((m) => m.noteId)).toEqual(["ws-foreign-stale"]);
+    expect(await repository.listOutbox("owner-A")).toEqual([]);
+  });
 });

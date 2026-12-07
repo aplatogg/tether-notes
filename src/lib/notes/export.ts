@@ -54,9 +54,10 @@ export function htmlToMarkdown(html: string): string {
             return void (out += `![${alt}](${src})`);
           }
           case "audio": {
+            if (node.closest('[data-type="voice-note"]')) return void (out += "");
             const duration = node.getAttribute("data-duration");
             const transcript = node.getAttribute("data-transcript")?.trim();
-            const label = duration ? `[Voice note (${duration}s)]` : "[Voice note]";
+            const label = duration ? `[Voice note (${duration})]` : "[Voice note]";
             return void (out += transcript ? `${label} ${transcript}` : label);
           }
           case "br":
@@ -67,6 +68,34 @@ export function htmlToMarkdown(html: string): string {
       }
     });
     return out;
+  };
+
+  const collectLiParts = (container: Element, depth: number, textParts: string[], nestedParts: string[]) => {
+    container.childNodes.forEach((child) => {
+      if (child.nodeType === Node.ELEMENT_NODE) {
+        const el = child as Element;
+        const tag = el.tagName.toLowerCase();
+        if (tag === "label") return;
+        if (tag === "ul" || tag === "ol") {
+          nestedParts.push(renderList(el, depth + 1));
+          return;
+        }
+        if (tag === "div") {
+          collectLiParts(el, depth, textParts, nestedParts);
+          return;
+        }
+        if (tag === "p") {
+          const t = inline(el).trim();
+          if (t) textParts.push(t);
+          return;
+        }
+      }
+      const t =
+        child.nodeType === Node.TEXT_NODE
+          ? (child.textContent ?? "").replace(/\s+/gu, " ").trim()
+          : inline(child as Element).trim();
+      if (t) textParts.push(t);
+    });
   };
 
   const renderList = (listEl: Element, depth = 0): string => {
@@ -84,26 +113,7 @@ export function htmlToMarkdown(html: string): string {
 
       const textParts: string[] = [];
       const nestedParts: string[] = [];
-      li.childNodes.forEach((child) => {
-        if (child.nodeType === Node.ELEMENT_NODE) {
-          const el = child as Element;
-          const tag = el.tagName.toLowerCase();
-          if (tag === "ul" || tag === "ol") {
-            nestedParts.push(renderList(el, depth + 1));
-            return;
-          }
-          if (tag === "p") {
-            const t = inline(el).trim();
-            if (t) textParts.push(t);
-            return;
-          }
-        }
-        const t =
-          child.nodeType === Node.TEXT_NODE
-            ? (child.textContent ?? "").replace(/\s+/gu, " ").trim()
-            : inline(child as Element).trim();
-        if (t) textParts.push(t);
-      });
+      collectLiParts(li, depth, textParts, nestedParts);
 
       const line = `${indent}${prefix}${textParts.join(" ")}`.trimEnd();
       return nestedParts.length > 0 ? `${line}\n${nestedParts.join("\n")}` : line;
@@ -112,6 +122,12 @@ export function htmlToMarkdown(html: string): string {
   };
 
   const block = (el: Element): string => {
+    if (el.tagName.toLowerCase() === "div" && el.getAttribute("data-type") === "voice-note") {
+      const duration = el.getAttribute("data-duration")?.trim();
+      const transcript = el.getAttribute("data-transcript")?.trim();
+      const label = duration ? `[Voice note (${duration})]` : "[Voice note]";
+      return `${transcript ? `${label} ${transcript}` : label}\n`;
+    }
     switch (el.tagName.toLowerCase()) {
       case "h1":
         return `\n# ${inline(el).trim()}\n`;

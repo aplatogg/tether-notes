@@ -74,9 +74,10 @@ export function ReminderControl({
         <div className="reminder-popover" role="dialog" aria-label="Reminder">
           <label htmlFor="reminder-at">Remind me at</label>
           <input
+            key={`${note.id}:${note.reminderAt ?? ""}`}
             id="reminder-at"
             type="datetime-local"
-            value={value}
+            defaultValue={value}
             onChange={(event) => {
               const raw = event.target.value;
               if (!raw) {
@@ -84,7 +85,11 @@ export function ReminderControl({
                 return;
               }
               const parsed = new Date(raw);
-              if (!Number.isNaN(parsed.getTime())) {
+              if (
+                !Number.isNaN(parsed.getTime()) &&
+                parsed.getFullYear() >= 1970 &&
+                parsed.getFullYear() <= 9999
+              ) {
                 onChange({ reminderAt: parsed.toISOString() });
               }
             }}
@@ -106,8 +111,8 @@ export function ReminderControl({
 function toLocalInput(iso: string): string {
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return "";
-  const pad = (value: number) => String(value).padStart(2, "0");
-  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
+  const pad = (value: number, width = 2) => String(value).padStart(width, "0");
+  return `${pad(date.getFullYear(), 4)}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:${pad(date.getMinutes())}`;
 }
 
 /* ---------- metadata bar pills (workspace, folder/group, tags) ---------- */

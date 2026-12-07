@@ -614,6 +614,7 @@ function ToolButton({ label, active, disabled, onClick, children }: ToolButtonPr
     <button
       type="button"
       className={active ? "format-button is-active" : "format-button"}
+      onMouseDown={(event) => event.preventDefault()}
       onClick={onClick}
       aria-label={label}
       title={label}
@@ -1023,7 +1024,6 @@ export function RichEditor({
       window.setTimeout(() => {
         setSlashMatch(null);
         setNoteLinkMatch(null);
-        setNoteLinkOpenManual(false);
         setBubblePos(null);
       }, 120);
     },
@@ -1116,15 +1116,34 @@ export function RichEditor({
   }
 
   useEffect(() => {
+    if (!noteLinkOpenManual) return;
+    const closeOnOutside = (event: MouseEvent) => {
+      const target = event.target as Element | null;
+      if (target?.closest('.note-link-menu, [aria-label="Link note"]')) return;
+      setNoteLinkOpenManual(false);
+    };
+    document.addEventListener("mousedown", closeOnOutside);
+    return () => document.removeEventListener("mousedown", closeOnOutside);
+  }, [noteLinkOpenManual]);
+
+  useEffect(() => {
     if (!editor) return;
     const handler = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
+        event.stopPropagation();
         onSaveShortcut?.();
         return;
       }
 
-      const activeNotePicker = (noteLinkMatch || noteLinkOpenManual) && noteLinkCandidates.length > 0;
+      const inTextControl =
+        document.activeElement instanceof HTMLInputElement ||
+        document.activeElement instanceof HTMLTextAreaElement;
+      const activeNotePicker =
+        (noteLinkMatch || noteLinkOpenManual) &&
+        noteLinkCandidates.length > 0 &&
+        !inTextControl &&
+        (editor.isFocused || noteLinkOpenManual);
       if (activeNotePicker) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
@@ -1399,6 +1418,7 @@ export function RichEditor({
           </button>
           <button
             type="button"
+            onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
               setNoteLinkOpenManual((prev) => !prev);
               setNoteLinkIndex(0);

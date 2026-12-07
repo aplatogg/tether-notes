@@ -230,7 +230,7 @@ async stop(): Promise<void> {
       }
 
       // stop() or another attempt may have won the race while subscribing.
-      if (this.stopping || this.releaseSubscription) {
+      if (!this.active || this.stopping || this.releaseSubscription) {
         await release?.();
         return;
       }
@@ -380,25 +380,26 @@ async stop(): Promise<void> {
     }
 
     const remoteNotes = await this.adapter.pull(this.userId);
-    this.lastPull = remoteNotes;
+    const taggedNotes = remoteNotes.map((note) =>
+      note.workspaceId && note.userId !== this.userId
+        ? { ...note, sharedFor: this.userId }
+        : note,
+    );
+    this.lastPull = taggedNotes;
     this.lastPullAt = this.nowMs();
 
-    for (const note of remoteNotes) {
+    for (const tagged of taggedNotes) {
       // Own notes, grant-shared notes (read-only), and workspace notes (collaborative).
-      if (note.userId === this.userId || note.shared || note.workspaceId) {
-        const tagged =
-          note.workspaceId && note.userId !== this.userId
-            ? { ...note, sharedFor: this.userId }
-            : note;
+      if (tagged.userId === this.userId || tagged.shared || tagged.workspaceId) {
         await this.repository.mergeRemote(tagged);
       }
     }
 
+    const remoteIds = new Set(remoteNotes.map((note) => note.id));
+    await this.repository.claimLegacyWorkspaceOutbox(this.userId, remoteIds);
+
     // Rows that vanished remotely (hard purge) and aren't pending locally.
-    await this.repository.pruneRemoteMissing(
-      this.userId,
-      new Set(remoteNotes.map((note) => note.id)),
-    );
+    await this.repository.pruneRemoteMissing(this.userId, remoteIds);
   }
 
   private async pushOutbox(): Promise<void> {

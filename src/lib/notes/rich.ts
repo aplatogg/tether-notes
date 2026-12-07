@@ -3,7 +3,7 @@ import { parseBlocks, parseInline } from "@/lib/notes/format";
 import { normalizeHighlightColor } from "@/lib/notes/highlight-colors";
 
 const HTML_PATTERN =
-  /^\s*<(?:p|div|h[1-6]|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|th|td|hr|br|img|audio|a|strong|em|u|s|mark|span|label|input|details|summary)(?:[\s/>]|$)/i;
+  /^\s*<(?:p|div|h[1-6]|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|th|td|hr|br|img|audio|a|strong|em|u|s|mark|span|label|input|details|summary)(?:\s[^>]*|\/?)>/i;
 
 /** Notes written by the rich editor store HTML; older notes store markdown. */
 export function isHtmlBody(body: string): boolean {

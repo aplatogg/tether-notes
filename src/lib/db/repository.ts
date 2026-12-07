@@ -141,7 +141,7 @@ export class NotesRepository {
     }
   }
 
-  async localUpsert(value: Note): Promise<Note> {
+  async localUpsert(value: Note, actorUserId?: string | null): Promise<Note> {
     const input = parseNote(value);
     const timestamp = timestampSchema.parse(this.now());
     const operationId = z.string().min(1).parse(this.createOperationId());
@@ -156,6 +156,9 @@ export class NotesRepository {
         const existingMutation = await this.database.outbox.get(input.id);
         const saved = parseNote({
           ...withoutSyncError(input),
+          ...(actorUserId != null && input.userId !== actorUserId
+            ? { sharedFor: actorUserId }
+            : {}),
           createdAt: existingNote?.createdAt ?? input.createdAt,
           deletedAt: null,
           updatedAt: timestamp,
@@ -163,7 +166,7 @@ export class NotesRepository {
         });
         const mutation: OutboxMutation = {
           noteId: saved.id,
-          userId: saved.sharedFor ?? saved.userId,
+          userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "upsert",
           payload: saved,
           operationId,
@@ -180,7 +183,7 @@ export class NotesRepository {
     );
   }
 
-  async localSoftDelete(noteId: string): Promise<Note> {
+  async localSoftDelete(noteId: string, actorUserId?: string | null): Promise<Note> {
     const id = z.string().min(1).parse(noteId);
     const timestamp = timestampSchema.parse(this.now());
     const operationId = z.string().min(1).parse(this.createOperationId());
@@ -198,15 +201,19 @@ export class NotesRepository {
         }
 
         const existingMutation = await this.database.outbox.get(id);
+        const base = withoutSyncError(parseNote(fromStoredNote(existingNote)));
         const saved = parseNote({
-          ...withoutSyncError(parseNote(fromStoredNote(existingNote))),
+          ...base,
+          ...(actorUserId != null && base.userId !== actorUserId
+            ? { sharedFor: actorUserId }
+            : {}),
           deletedAt: timestamp,
           updatedAt: timestamp,
           syncStatus: "pending",
         });
         const mutation: OutboxMutation = {
           noteId: saved.id,
-          userId: saved.sharedFor ?? saved.userId,
+          userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "delete",
           payload: saved,
           operationId,
@@ -364,7 +371,7 @@ export class NotesRepository {
   }
 
   /** Restores a trashed note by clearing deleted_at and queueing the change. */
-  async restore(noteId: string): Promise<Note> {
+  async restore(noteId: string, actorUserId?: string | null): Promise<Note> {
     const id = z.string().min(1).parse(noteId);
     const timestamp = timestampSchema.parse(this.now());
     const operationId = z.string().min(1).parse(this.createOperationId());
@@ -379,15 +386,19 @@ export class NotesRepository {
         if (!existing) throw new Error(`Note not found: ${id}`);
 
         const existingMutation = await this.database.outbox.get(id);
+        const base = withoutSyncError(parseNote(fromStoredNote(existing)));
         const restored = parseNote({
-          ...withoutSyncError(parseNote(fromStoredNote(existing))),
+          ...base,
+          ...(actorUserId != null && base.userId !== actorUserId
+            ? { sharedFor: actorUserId }
+            : {}),
           deletedAt: null,
           updatedAt: timestamp,
           syncStatus: "pending",
         });
         const mutation: OutboxMutation = {
           noteId: restored.id,
-          userId: restored.sharedFor ?? restored.userId,
+          userId: actorUserId !== undefined ? actorUserId : (restored.sharedFor ?? restored.userId),
           kind: "upsert",
           payload: restored,
           operationId,
@@ -496,7 +507,12 @@ export class NotesRepository {
           .filter((note) => note.sharedFor === ownerId)
           .delete();
         const mutationsDeleted = await this.database.outbox
-          .filter((mutation) => mutation.userId === ownerId)
+          .filter(
+            (mutation) =>
+              mutation.userId === ownerId ||
+              (mutation.userId === WORKSPACE_MUTATION_OWNER &&
+                (mutation.payload.userId === ownerId || mutation.payload.sharedFor === ownerId)),
+          )
           .delete();
 
         return { notesDeleted: notesDeleted + sharedDeleted + workspaceDeleted, mutationsDeleted };
@@ -551,6 +567,26 @@ export class NotesRepository {
     return mutations.sort((left, right) => {
       const timestampOrder = left.createdAt.localeCompare(right.createdAt);
       return timestampOrder === 0 ? left.noteId.localeCompare(right.noteId) : timestampOrder;
+    });
+  }
+
+  /** Migrates legacy pre-isolation "workspace" outbox rows visible to this user. */
+  async claimLegacyWorkspaceOutbox(
+    userId: string,
+    visibleNoteIds: ReadonlySet<string>,
+  ): Promise<number> {
+    const ownerId = z.string().min(1).parse(userId);
+    return this.database.transaction("rw", this.database.outbox, async () => {
+      const legacy = await this.database.outbox
+        .filter((mutation) => mutation.userId === WORKSPACE_MUTATION_OWNER)
+        .toArray();
+      let claimed = 0;
+      for (const mutation of legacy) {
+        if (!visibleNoteIds.has(mutation.noteId)) continue;
+        await this.database.outbox.put({ ...mutation, userId: ownerId });
+        claimed += 1;
+      }
+      return claimed;
     });
   }
 

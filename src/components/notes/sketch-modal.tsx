@@ -56,26 +56,33 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
     }
   }
 
+  const activePointerIdRef = useRef<number | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
   useEffect(() => {
     if (!open) return;
     strokesRef.current = [];
     activeStrokeRef.current = null;
+    activePointerIdRef.current = null;
     queueMicrotask(() => setHasStrokes(false));
     const timer = window.setTimeout(redrawAll, 0);
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
+      activePointerIdRef.current = null;
       window.clearTimeout(timer);
       window.removeEventListener("keydown", onKeyDown, true);
     };
-  }, [open, onClose]);
-
-  const activePointerIdRef = useRef<number | null>(null);
+  }, [open]);
 
   if (!open) return null;
 
@@ -126,6 +133,7 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
   function handleClear() {
     strokesRef.current = [];
     activeStrokeRef.current = null;
+    activePointerIdRef.current = null;
     setHasStrokes(false);
     redrawAll();
   }
@@ -224,6 +232,7 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
             onPointerMove={handlePointerMove}
             onPointerUp={handlePointerUp}
             onPointerCancel={handlePointerUp}
+            onLostPointerCapture={handlePointerUp}
           />
         </div>
 

@@ -239,6 +239,24 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
     softDelete: write,
 
     async purge(noteId) {
+      const notesTable = client.from("notes") as unknown as {
+        select?: (columns: string) => {
+          eq: (column: string, value: string) => {
+            maybeSingle?: () => Promise<{ data: { user_id?: unknown } | null }>;
+          };
+        };
+      };
+      if (typeof client.auth?.getUser === "function" && typeof notesTable?.select === "function") {
+        const { data: authData } = await client.auth.getUser();
+        const authUserId = authData?.user?.id;
+        const selectQuery = notesTable.select("user_id").eq("id", noteId);
+        if (authUserId && typeof selectQuery.maybeSingle === "function") {
+          const { data: noteRow } = await selectQuery.maybeSingle();
+          if (noteRow && typeof noteRow.user_id === "string" && noteRow.user_id !== authUserId) {
+            throw new Error("Only the owner can permanently delete this note");
+          }
+        }
+      }
       const attachmentsTable = client.from("note_attachments") as unknown as {
         select?: (columns: string) => {
           eq: (column: string, value: string) => Promise<{ data: Array<{ path?: unknown }> | null }>;

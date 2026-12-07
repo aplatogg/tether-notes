@@ -542,9 +542,17 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     }
   }
 
-  const persistAutosave = useEffectEvent(
-    (candidate: Note, revision: number) => void persistDraft(candidate, revision),
-  );
+  const activeDraftRef = useRef<Note | null>(activeDraft);
+  useEffect(() => {
+    activeDraftRef.current = activeDraft;
+  }, [activeDraft]);
+  const lastFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
+  const confirmingDeleteRef = useRef(false);
+
+  const persistAutosave = useEffectEvent((candidate: Note, revision: number) => {
+    if (confirmingDeleteRef.current) return;
+    void persistDraft(candidate, revision);
+  });
 
   useEffect(() => {
     if (!draft || !isDirty) {
@@ -574,7 +582,9 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     }
     const revision = draftRevision.current;
     if (lastFlushedRevisionRef.current === revision) return;
-    await persistDraft(activeDraft, revision);
+    const promise = persistDraft(activeDraft, revision);
+    lastFlushPromiseRef.current = promise;
+    await promise;
   }
 
   const flushOnUnload = useEffectEvent(() => {
@@ -655,7 +665,10 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
   function handleDraftChange(changes: Partial<Note>) {
     draftRevision.current += 1;
-    setDraft((current) => (current ? { ...current, ...changes } : current));
+    const base = activeDraftRef.current;
+    const next = base ? { ...base, ...changes } : null;
+    activeDraftRef.current = next;
+    setDraft(next);
     setIsDirty(true);
   }
 
@@ -717,12 +730,20 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
   async function handleDelete() {
     if (!activeDraft) return;
+    confirmingDeleteRef.current = true;
+    let confirmed = false;
+    try {
+      confirmed = window.confirm("Delete this note? It will be removed from every synced device.");
+    } finally {
+      confirmingDeleteRef.current = false;
+    }
+    if (!confirmed) {
+      if (isDirty) void flushCurrentDraft();
+      return;
+    }
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
-    }
-    if (!window.confirm("Delete this note? It will be removed from every synced device.")) {
-      return;
     }
 
     try {
@@ -1049,31 +1070,44 @@ async function handleDeleteForever() {
   // Fire local notifications for due reminders.
   useEffect(() => {
     if (!workspace.notes) return;
+    let cancelled = false;
+    let running = false;
     const check = async () => {
-      const now = new Date();
-      const { fired, changed } = reconcileFiredReminders(
-        workspace.notes ?? [],
-        loadFiredReminders(),
-        now,
-      );
-      const due = dueReminders(workspace.notes ?? [], now, fired);
-      let added = false;
-      for (const note of due) {
-        const dispatched = await notifyDue(note);
-        if (dispatched) {
-          const key = reminderKey(note);
-          if (key) {
-            fired.add(key);
-            added = true;
+      if (running || cancelled) return;
+      running = true;
+      try {
+        const now = new Date();
+        const { fired, changed } = reconcileFiredReminders(
+          workspace.notes ?? [],
+          loadFiredReminders(),
+          now,
+        );
+        const due = dueReminders(workspace.notes ?? [], now, fired);
+        let added = false;
+        for (const note of due) {
+          if (cancelled) return;
+          const dispatched = await notifyDue(note);
+          if (cancelled) return;
+          if (dispatched) {
+            const key = reminderKey(note);
+            if (key) {
+              fired.add(key);
+              added = true;
+            }
           }
         }
+        // Persist on a fired reminder or whenever pruning/migration rewrote the set.
+        if (!cancelled && (changed || added)) saveFiredReminders(fired);
+      } finally {
+        running = false;
       }
-      // Persist on a fired reminder or whenever pruning/migration rewrote the set.
-      if (changed || added) saveFiredReminders(fired);
     };
     void check();
     const timer = window.setInterval(() => void check(), 30_000);
-    return () => window.clearInterval(timer);
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
   }, [workspace.notes]);
 
   const handleShortcut = useEffectEvent((event: KeyboardEvent) => {
@@ -1098,8 +1132,9 @@ async function handleDeleteForever() {
     }
 
     if (command && event.key.toLowerCase() === "s") {
+      if (event.defaultPrevented) return;
       event.preventDefault();
-      flushCurrentDraft();
+      void flushCurrentDraft();
       return;
     }
 
@@ -1835,9 +1870,25 @@ async function handleDeleteForever() {
               workspaces={workspaces}
               onChange={handleDraftChange}
               onCommitNoteBody={(noteId, body) => {
-                const target = (workspace.notes ?? []).find((n) => n.id === noteId);
-                if (!target || target.deletedAt || (target.shared && !target.workspaceId)) return;
-                void workspace.saveNote({ ...target, body });
+                void (async () => {
+                  const currentActive = activeDraftRef.current;
+                  if (currentActive && currentActive.id === noteId) {
+                    if (currentActive.deletedAt || (currentActive.shared && !currentActive.workspaceId)) return;
+                    draftRevision.current += 1;
+                    const rev = draftRevision.current;
+                    const merged = { ...currentActive, body };
+                    activeDraftRef.current = merged;
+                    setDraft(merged);
+                    await persistDraft(merged, rev);
+                    return;
+                  }
+                  await lastFlushPromiseRef.current;
+                  const latest =
+                    (await workspace.getNote(noteId)) ??
+                    (workspace.notes ?? []).find((n) => n.id === noteId);
+                  if (!latest || latest.deletedAt || (latest.shared && !latest.workspaceId)) return;
+                  await workspace.saveNote({ ...latest, body });
+                })();
               }}
               onSave={flushCurrentDraft}
               onDuplicate={(decryptedBody) => void handleDuplicate(decryptedBody)}

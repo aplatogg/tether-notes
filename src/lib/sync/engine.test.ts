@@ -549,6 +549,91 @@ describe("SyncEngine", () => {
     const lastPull = engine.getLastPull();
     expect(lastPull?.some((note) => note.id === created.id)).toBe(true);
   });
+
+  test("soft-deleting a foreign workspace note pushes delete and keeps it deleted in lastPull", async () => {
+    const wsId = "90b40e54-7493-484e-b43c-bc61395c74de";
+    const foreignNote = makeNote({
+      id: "ws-foreign-note",
+      userId: "owner-A",
+      workspaceId: wsId,
+      syncStatus: "synced",
+    });
+    const softDelete = vi.fn(async () => undefined);
+    await repository.applyRemoteUpsert(foreignNote);
+    await repository.localSoftDelete(foreignNote.id, USER_ID);
+
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull: async () => [foreignNote], softDelete }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    await engine.sync();
+    expect(softDelete).toHaveBeenCalledTimes(1);
+    const updated = engine.getLastPull()?.find((n) => n.id === foreignNote.id);
+    expect(updated?.deletedAt).not.toBeNull();
+    expect(updated?.sharedFor).toBe(USER_ID);
+  });
+
+  test("releases realtime channel if stop() completes while subscribe() is still in flight", async () => {
+    let resolveSubscribe!: (release: () => void) => void;
+    const release = vi.fn();
+    const subscribe = vi.fn(
+      () =>
+        new Promise<() => void>((resolve) => {
+          resolveSubscribe = resolve;
+        }),
+    );
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull: async () => [], subscribe }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    const startPromise = engine.start();
+    await vi.waitFor(() => expect(subscribe).toHaveBeenCalledTimes(1));
+    await engine.stop();
+    resolveSubscribe(release);
+    await startPromise;
+
+    expect(release).toHaveBeenCalledTimes(1);
+  });
+
+  test("claims legacy pre-isolation 'workspace' outbox mutations during pull", async () => {
+    const wsId = "90b40e54-7493-484e-b43c-bc61395c74de";
+    const remoteNote = makeNote({
+      id: "legacy-ws-note",
+      userId: "owner-A",
+      workspaceId: wsId,
+      syncStatus: "synced",
+    });
+    const deletedNote = { ...remoteNote, deletedAt: "2026-12-07T00:00:00.000Z" };
+    await repository.applyRemoteUpsert(remoteNote);
+    await database.outbox.put({
+      noteId: remoteNote.id,
+      userId: "workspace",
+      kind: "delete",
+      payload: deletedNote,
+      operationId: "legacy-op-1",
+      attempts: 0,
+      createdAt: "2026-12-07T00:00:00.000Z",
+      updatedAt: "2026-12-07T00:00:00.000Z",
+    });
+
+    const softDelete = vi.fn(async () => undefined);
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull: async () => [remoteNote], softDelete }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    await engine.sync();
+    expect(softDelete).toHaveBeenCalledTimes(1);
+    expect(await repository.listOutbox(USER_ID)).toEqual([]);
+  });
 });
 
 function flush(): Promise<void> {

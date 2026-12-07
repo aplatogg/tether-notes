@@ -161,5 +161,11 @@ describe("export/import JSON round-trip", () => {
     expect(imported.createdAt).toBe("2026-12-01T09:00:00.000Z");
     expect(imported.updatedAt).toBe("2026-12-01T09:30:00.000Z");
     expect(imported.reminderAt).toBe("2026-12-10T10:00:00.000Z");
+
+    const tiptapTaskAndVoice = htmlToMarkdown(
+      '<ul data-type="taskList"><li data-type="taskItem" data-checked="false"><label><input type="checkbox"><span></span></label><div><p>Parent task</p><ul data-type="taskList"><li data-type="taskItem" data-checked="true"><label><input type="checkbox" checked><span></span></label><div><p>Nested child</p></div></li></ul></div></li></ul><div data-type="voice-note" data-duration="01:23" data-transcript="hello world"><div class="voice-note-card-head"><span>Voice Note (01:23)</span></div><audio controls src="data:audio/webm;base64,AA=="></audio><p>hello world</p></div>',
+    );
+    expect(tiptapTaskAndVoice).toContain("- [ ] Parent task\n  - [x] Nested child");
+    expect(tiptapTaskAndVoice).toContain("[Voice note (01:23)] hello world");
   });
 });

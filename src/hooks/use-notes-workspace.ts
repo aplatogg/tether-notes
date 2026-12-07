@@ -230,7 +230,7 @@ export function useNotesWorkspace(
   async function createNote(): Promise<Note> {
     const draft = createDraftNote({ userId });
     const saved = await withRepository((activeRepository) =>
-      activeRepository.localUpsert(draft),
+      activeRepository.localUpsert(draft, userId),
     );
     applyLocalPatch(saved);
     void engineRef.current?.sync();
@@ -239,7 +239,7 @@ export function useNotesWorkspace(
 
 async function saveNote(note: Note): Promise<Note> {
     const saved = await withRepository((activeRepository) =>
-      activeRepository.localUpsert(note),
+      activeRepository.localUpsert(note, userId),
     );
     applyLocalPatch(saved);
     void engineRef.current?.sync();
@@ -248,7 +248,7 @@ async function saveNote(note: Note): Promise<Note> {
 
   async function deleteNote(noteId: string): Promise<Note> {
     const saved = await withRepository((activeRepository) =>
-      activeRepository.localSoftDelete(noteId),
+      activeRepository.localSoftDelete(noteId, userId),
     );
     // Trashing keeps the row (it moves to Trash), so patch rather than remove.
     applyLocalPatch(saved);
@@ -257,7 +257,7 @@ async function saveNote(note: Note): Promise<Note> {
   }
 
   async function restoreNote(noteId: string): Promise<Note> {
-    const saved = await withRepository((activeRepository) => activeRepository.restore(noteId));
+    const saved = await withRepository((activeRepository) => activeRepository.restore(noteId, userId));
     applyLocalPatch(saved);
     void engineRef.current?.sync();
     return saved;
@@ -300,7 +300,8 @@ async function deleteForever(noteId: string): Promise<void> {
     if (!repository) return 0;
 
     const all = await withRepository((activeRepository) => activeRepository.list(userId));
-    const expired = selectExpired(all);
+    const ownNotes = all.filter((n) => !n.shared && (!userId || !n.userId || n.userId === userId));
+    const expired = selectExpired(ownNotes);
     let removed = 0;
 
     for (const note of expired) {
@@ -316,9 +317,15 @@ async function deleteForever(noteId: string): Promise<void> {
 
     return removed;
   }
+  async function getNote(noteId: string): Promise<Note | undefined> {
+    if (!repository) return undefined;
+    return repository.get(noteId);
+  }
+
   return {
     notes,
     customFolders,
+    getNote,
     addCustomFolder,
     isLoading: repository === null || notes === undefined,
     storageError,

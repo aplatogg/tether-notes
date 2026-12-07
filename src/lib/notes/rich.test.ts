@@ -198,6 +198,9 @@ describe("sanitizeHtml hardening", () => {
   it("does not misclassify plain text starting with <email> or <T> as HTML", () => {
     expect(isHtmlBody("<user@example.com> hello")).toBe(false);
     expect(isHtmlBody("<T> generic type")).toBe(false);
+    expect(isHtmlBody("<a is smaller than b")).toBe(false);
+    expect(isHtmlBody("<s 10")).toBe(false);
+    expect(markdownToHtml("<a is smaller than b")).toContain("&lt;a is smaller than b");
     expect(isHtmlBody("<p>Real HTML</p>")).toBe(true);
   });
 });

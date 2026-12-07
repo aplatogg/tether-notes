@@ -133,7 +133,7 @@ export function NoteEditor({
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const encryptSeqRef = useRef(0);
   const latestSeqByNoteRef = useRef<Record<string, number>>({});
-  const pendingEncryptRef = useRef<{ noteId: string; promise: Promise<void> } | null>(null);
+  const pendingEncryptRef = useRef<{ noteId: string; promise: Promise<string | null> } | null>(null);
   const unlockedKeysRef = useRef<Record<string, { lockHash: string; key: CryptoKey }>>({});
   const lastEncryptedBodyRef = useRef<Record<string, string>>({});
   const activeNoteIdRef = useRef<string | null>(note?.id ?? null);
@@ -286,14 +286,15 @@ export function NoteEditor({
       const encryptPromise = cachedKey
         ? encryptBodyWithKey(html, cachedKey)
         : encryptLockedBody(html, activePin, lockHash);
-      const tracked = encryptPromise.then((ciphertext) => {
-        if (latestSeqByNoteRef.current[targetNoteId] !== seq) return;
+      const tracked = encryptPromise.then((ciphertext): string | null => {
+        if (latestSeqByNoteRef.current[targetNoteId] !== seq) return null;
         lastEncryptedBodyRef.current[targetNoteId] = ciphertext;
         if (activeNoteIdRef.current === targetNoteId) {
           onChange({ body: ciphertext });
         } else {
           onCommitNoteBody?.(targetNoteId, ciphertext);
         }
+        return ciphertext;
       });
       pendingEncryptRef.current = { noteId: targetNoteId, promise: tracked };
       void tracked.finally(() => {
@@ -309,7 +310,13 @@ export function NoteEditor({
   function handleSaveAction() {
     const pending = pendingEncryptRef.current;
     if (note && pending && pending.noteId === note.id) {
-      void pending.promise.then(() => onSave());
+      void pending.promise.then((ciphertext) => {
+        if (ciphertext !== null && activeNoteIdRef.current === note.id && onCommitNoteBody) {
+          onCommitNoteBody(note.id, ciphertext);
+          return;
+        }
+        onSave();
+      });
       return;
     }
     onSave();

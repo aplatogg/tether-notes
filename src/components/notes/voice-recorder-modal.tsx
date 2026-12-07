@@ -56,6 +56,11 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   const speechRef = useRef<SpeechRecLike | null>(null);
   const openRef = useRef(open);
   const sessionIdRef = useRef(0);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
 
   function stopTracks() {
     if (timerRef.current !== null) {
@@ -97,7 +102,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       if (event.key !== "Escape") return;
       event.preventDefault();
       event.stopPropagation();
-      onClose();
+      onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => {
@@ -105,7 +110,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       window.removeEventListener("keydown", onKeyDown, true);
       stopTracks();
     };
-  }, [open, onClose]);
+  }, [open]);
 
   if (!open) return null;
 
