@@ -6,12 +6,22 @@ import { ArrowUpRight, Check, LoaderCircle } from "lucide-react";
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
 import { displayTitle } from "@/lib/notes/model";
 import { miniPrefillFromSearch } from "@/lib/notes/mini";
+import { bodyToPlainText, isHtmlBody } from "@/lib/notes/rich";
 import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
 import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 
 const isTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+function hasRichHtmlContent(body: string): boolean {
+  return (
+    isHtmlBody(body) &&
+    /<(?:img|audio|table|ul|ol|pre|blockquote|mark|a|strong|em|u|s|code|h1|h2|h3|div\s+data-type=)/i.test(
+      body,
+    )
+  );
+}
 
 async function hideWindow() {
   if (!isTauri()) return;
@@ -41,6 +51,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
   );
   const workspace = useNotesWorkspace(userId, adapter);
   const [text, setText] = useState("");
+  const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
@@ -69,14 +80,16 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
     const value = text.trim();
     if (!value || saving) return;
 
+    const targetId = noteId ?? editingNoteId ?? undefined;
     setSaving(true);
     try {
       const [firstLine, ...rest] = value.split(/\r?\n/);
       const title = firstLine.slice(0, 120);
-      const body = rest.length > 0 ? value : "";
+      const restBody = rest.join("\n").trim();
+      const body = restBody || (firstLine.length > 120 ? firstLine : "");
 
-      if (noteId) {
-        const existing = workspace.notes?.find((note) => note.id === noteId);
+      if (targetId) {
+        const existing = workspace.notes?.find((note) => note.id === targetId);
         if (
           existing &&
           !existing.deletedAt &&
@@ -91,9 +104,10 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
       }
 
       setText("");
+      setEditingNoteId(null);
       setSaved(true);
       window.setTimeout(() => setSaved(false), 1400);
-      if (!noteId) await hideWindow();
+      if (!targetId) await hideWindow();
     } finally {
       setSaving(false);
     }
@@ -125,7 +139,11 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
         ref={textareaRef}
         className="mini-input"
         value={text}
-        onChange={(event) => setText(event.target.value)}
+        onChange={(event) => {
+          const next = event.target.value;
+          setText(next);
+          if (!next.trim()) setEditingNoteId(null);
+        }}
         onKeyDown={(event) => {
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
             event.preventDefault();
@@ -139,6 +157,19 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 
       <div className="mini-actions">
         <span className="mini-hint">Ctrl+Enter to save · Esc to hide</span>
+        {editingNoteId ? (
+          <button
+            className="secondary-button"
+            type="button"
+            onClick={() => {
+              setEditingNoteId(null);
+              setText("");
+              textareaRef.current?.focus();
+            }}
+          >
+            Cancel edit
+          </button>
+        ) : null}
         <button
           className="primary-button mini-save"
           type="button"
@@ -146,22 +177,36 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
           disabled={saving || text.trim().length === 0}
         >
           {saving ? <LoaderCircle className="spin" aria-hidden="true" /> : saved ? <Check aria-hidden="true" /> : null}
-          {saved ? "Saved" : "Save"}
+          {saved ? "Saved" : editingNoteId ? "Update" : "Save"}
         </button>
       </div>
 
       {recent.length > 0 ? (
         <div className="mini-recent">
           <span className="mini-recent-label">Recent</span>
-          {recent.map((note) => (
-            <button
-              key={note.id}
-              type="button"
-              onClick={() => setText([displayTitle(note), note.body].filter(Boolean).join("\n"))}
-            >
-              {displayTitle(note)}
-            </button>
-          ))}
+          {recent.map((note) => {
+            const isRich = hasRichHtmlContent(note.body);
+            return (
+              <button
+                key={note.id}
+                type="button"
+                title={isRich ? "Rich note — opens in main workspace" : "Edit in mini window"}
+                onClick={() => {
+                  if (isRich) {
+                    void openMainWindow();
+                    return;
+                  }
+                  const plain = isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;
+                  const combined = [note.title.trim(), plain.trim()].filter(Boolean).join("\n");
+                  setText(combined || displayTitle(note));
+                  setEditingNoteId(note.id);
+                  textareaRef.current?.focus();
+                }}
+              >
+                {displayTitle(note)}
+              </button>
+            );
+          })}
         </div>
       ) : null}
     </div>

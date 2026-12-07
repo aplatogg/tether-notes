@@ -1,4 +1,5 @@
 import { stripBlockPrefix } from "./format";
+import { isEncryptedBody } from "./lock";
 import { bodyToPlainText, isHtmlBody } from "./rich";
 import type { CreateDraftNoteInput, Note, NoteFilter, NoteSortMode } from "./types";
 
@@ -157,6 +158,10 @@ export function displayTitle(note: Note): string {
 
   if (explicitTitle) {
     return truncateGraphemes(explicitTitle, MAX_DISPLAY_TITLE_LENGTH);
+  }
+
+  if (note.lockHash || isEncryptedBody(note.body)) {
+    return "Locked note";
   }
 
   const bodyText = isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;

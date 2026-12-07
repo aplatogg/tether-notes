@@ -186,6 +186,38 @@ describe("displayTitle", () => {
 
     expect(displayTitle(makeNote({ title }))).toBe(`${"a".repeat(79)}${family}`);
   });
+
+  test("returns Locked note instead of leaking ciphertext for untitled locked notes", () => {
+    expect(
+      displayTitle(
+        makeNote({
+          title: "",
+          lockHash: "v2:600000:c2FsdA==:aGFzaA==",
+          body: "enc:v1:dGVzdGl2:Y2lwaGVydGV4dA==",
+        }),
+      ),
+    ).toBe("Locked note");
+
+    expect(
+      displayTitle(
+        makeNote({
+          title: "",
+          lockHash: null,
+          body: "enc:v1:dGVzdGl2:Y2lwaGVydGV4dA==",
+        }),
+      ),
+    ).toBe("Locked note");
+
+    expect(
+      displayTitle(
+        makeNote({
+          title: "Private Vault",
+          lockHash: "v2:600000:c2FsdA==:aGFzaA==",
+          body: "enc:v1:dGVzdGl2:Y2lwaGVydGV4dA==",
+        }),
+      ),
+    ).toBe("Private Vault");
+  });
 });
 
 describe("normalizeTags", () => {

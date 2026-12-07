@@ -306,27 +306,49 @@ export function AttachmentsPanel({
   const [recording, setRecording] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const recorderRef = useRef<MediaRecorder | null>(null);
+  const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const activeNoteIdRef = useRef(note.id);
 
   useEffect(() => {
+    activeNoteIdRef.current = note.id;
     queueMicrotask(() => {
       setAttachments([]);
       setUrls({});
       setError(null);
+      setRecording(false);
+      setBusy(false);
     });
-    if (!client || !note.userId) return;
 
     let active = true;
-    void listAttachments(client, note.id)
-      .then((rows) => {
-        if (active) setAttachments(rows);
-      })
-      .catch((cause: unknown) => {
-        if (active) setError(cause instanceof Error ? cause.message : String(cause));
-      });
+    if (client && note.userId) {
+      void listAttachments(client, note.id)
+        .then((rows) => {
+          if (active) setAttachments(rows);
+        })
+        .catch((cause: unknown) => {
+          if (active) setError(cause instanceof Error ? cause.message : String(cause));
+        });
+    }
 
     return () => {
       active = false;
+      activeNoteIdRef.current = "";
+      const recorder = recorderRef.current;
+      if (recorder && recorder.state !== "inactive") {
+        recorder.onstop = null;
+        recorder.ondataavailable = null;
+        try {
+          recorder.stop();
+        } catch {
+          // ignore cleanup stop errors
+        }
+      }
+      recorderRef.current = null;
+      if (streamRef.current) {
+        streamRef.current.getTracks().forEach((track) => track.stop());
+        streamRef.current = null;
+      }
     };
   }, [client, note.id, note.userId]);
 
@@ -353,17 +375,24 @@ export function AttachmentsPanel({
 
   async function handleFiles(files: FileList | null) {
     if (!client || !currentUserId || !files?.length) return;
+    const targetNoteId = note.id;
     setBusy(true);
     setError(null);
     try {
       for (const file of Array.from(files)) {
-        const uploaded = await uploadAttachment(client, note.id, currentUserId, file, file.name);
-        setAttachments((current) => [...current, uploaded]);
+        const uploaded = await uploadAttachment(client, targetNoteId, currentUserId, file, file.name);
+        if (activeNoteIdRef.current === targetNoteId) {
+          setAttachments((current) => [...current, uploaded]);
+        }
       }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeNoteIdRef.current === targetNoteId) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setBusy(false);
+      if (activeNoteIdRef.current === targetNoteId) {
+        setBusy(false);
+      }
       if (fileInputRef.current) fileInputRef.current.value = "";
     }
   }
@@ -375,8 +404,14 @@ export function AttachmentsPanel({
       return;
     }
 
+    const targetNoteId = note.id;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (activeNoteIdRef.current !== targetNoteId) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+      streamRef.current = stream;
       const recorder = new MediaRecorder(stream);
       chunksRef.current = [];
       recorder.ondataavailable = (event) => {
@@ -384,6 +419,10 @@ export function AttachmentsPanel({
       };
       recorder.onstop = () => {
         stream.getTracks().forEach((track) => track.stop());
+        if (streamRef.current === stream) streamRef.current = null;
+        if (recorderRef.current === recorder) recorderRef.current = null;
+        if (activeNoteIdRef.current !== targetNoteId) return;
+
         setRecording(false);
         const mime = recorder.mimeType || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: mime });
@@ -393,16 +432,22 @@ export function AttachmentsPanel({
           try {
             const uploaded = await uploadAttachment(
               client,
-              note.id,
+              targetNoteId,
               currentUserId,
               blob,
               `voice-${new Date().toISOString().replace(/[:.]/gu, "-")}.${extension}`,
             );
-            setAttachments((current) => [...current, uploaded]);
+            if (activeNoteIdRef.current === targetNoteId) {
+              setAttachments((current) => [...current, uploaded]);
+            }
           } catch (cause) {
-            setError(cause instanceof Error ? cause.message : String(cause));
+            if (activeNoteIdRef.current === targetNoteId) {
+              setError(cause instanceof Error ? cause.message : String(cause));
+            }
           } finally {
-            setBusy(false);
+            if (activeNoteIdRef.current === targetNoteId) {
+              setBusy(false);
+            }
           }
         })();
       };
@@ -410,7 +455,9 @@ export function AttachmentsPanel({
       recorder.start();
       setRecording(true);
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeNoteIdRef.current === targetNoteId) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     }
   }
 
@@ -520,6 +567,8 @@ export function AiSummaryPanel({
   const [result, setResult] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const activeNoteIdRef = useRef(note.id);
+  const summarySeqRef = useRef(0);
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -532,23 +581,34 @@ export function AiSummaryPanel({
   }, []);
 
   useEffect(() => {
+    activeNoteIdRef.current = note.id;
+    summarySeqRef.current += 1;
     queueMicrotask(() => {
       setResult(null);
       setError(null);
+      setBusy(false);
     });
   }, [note.id]);
 
   async function runSummary() {
     if (!config) return;
+    const targetNoteId = note.id;
+    const seq = ++summarySeqRef.current;
     setBusy(true);
     setError(null);
     try {
       const summary = await summarizeText(config, notePlainText(note));
-      setResult(summary);
+      if (seq === summarySeqRef.current && activeNoteIdRef.current === targetNoteId) {
+        setResult(summary);
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (seq === summarySeqRef.current && activeNoteIdRef.current === targetNoteId) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setBusy(false);
+      if (seq === summarySeqRef.current && activeNoteIdRef.current === targetNoteId) {
+        setBusy(false);
+      }
     }
   }
 

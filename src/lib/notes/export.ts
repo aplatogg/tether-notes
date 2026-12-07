@@ -224,19 +224,40 @@ export function parseImportFileContent(
   let title = baseName;
   let bodyText = normalized;
   let folder = "";
+  let reminderAt: string | null = null;
   const tags: string[] = [];
 
   if (lower.endsWith(".md") || lower.endsWith(".markdown")) {
-    const folderMatch = /^<!--\s*folder:\s*([^\n]+?)\s*-->\n?/i.exec(bodyText);
-    if (folderMatch) {
-      folder = folderMatch[1].trim().slice(0, 60);
-      bodyText = bodyText.slice(folderMatch[0].length);
-    }
+    const consumeLeadingComments = () => {
+      let matched = true;
+      while (matched) {
+        matched = false;
+        const folderMatch = /^\s*<!--\s*folder:\s*([^\n]+?)\s*-->\n?/i.exec(bodyText);
+        if (folderMatch) {
+          if (!folder) folder = folderMatch[1].trim().slice(0, 60);
+          bodyText = bodyText.slice(folderMatch[0].length);
+          matched = true;
+        }
+        const reminderMatch = /^\s*<!--\s*reminder:\s*([^\n]+?)\s*-->\n?/i.exec(bodyText);
+        if (reminderMatch) {
+          const candidate = reminderMatch[1].trim();
+          if (!reminderAt && !Number.isNaN(Date.parse(candidate))) {
+            reminderAt = candidate;
+          }
+          bodyText = bodyText.slice(reminderMatch[0].length);
+          matched = true;
+        }
+      }
+    };
+
+    consumeLeadingComments();
     const headingMatch = /^\s*#\s+([^\n]+)\n+/.exec(bodyText);
     if (headingMatch) {
       title = headingMatch[1].replace(/\\([\\`*_[\]{}()#+\-.!|])/g, "$1").trim() || baseName;
       bodyText = bodyText.slice(headingMatch[0].length);
     }
+    consumeLeadingComments();
+
     const tagsMatch = /\nTags:\s*((?:#[^\s#]+\s*)+)\s*$/i.exec(bodyText);
     if (tagsMatch) {
       for (const raw of tagsMatch[1].split(/\s+/)) {
@@ -257,6 +278,7 @@ export function parseImportFileContent(
       isPinned: false,
       isArchived: false,
       lockHash: null,
+      reminderAt,
       folder: folder || undefined,
       deletedAt: null,
       createdAt: now,

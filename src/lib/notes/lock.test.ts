@@ -4,7 +4,10 @@ import { NotesDatabase } from "@/lib/db/database";
 import { NotesRepository } from "@/lib/db/repository";
 import {
   createLockSecret,
+  decryptBodyWithKey,
   decryptLockedBody,
+  deriveLockedBodyKey,
+  encryptBodyWithKey,
   encryptLockedBody,
   isEncryptedBody,
   isLockSecret,
@@ -110,5 +113,20 @@ describe("note lock", () => {
     expect(rawOutbox?.payload.body).toBe(encrypted);
     expect(rawOutbox?.payload.body).not.toContain("998877");
     await db.delete();
+  });
+
+  it("derives a reusable AES-GCM CryptoKey that roundtrips with encryptBodyWithKey and decryptBodyWithKey", async () => {
+    const secret = await createLockSecret("55221100");
+    const wrongSecret = await createLockSecret("55221100");
+    const key = await deriveLockedBodyKey("55221100", secret);
+    const wrongKey = await deriveLockedBodyKey("55221100", wrongSecret);
+
+    const plaintext = "<p>Fast cached keystroke encryption test</p>";
+    const ciphertext = await encryptBodyWithKey(plaintext, key);
+
+    expect(isEncryptedBody(ciphertext)).toBe(true);
+    await expect(decryptBodyWithKey(ciphertext, key)).resolves.toBe(plaintext);
+    await expect(decryptBodyWithKey(ciphertext, wrongKey)).resolves.toBeNull();
+    await expect(decryptLockedBody(ciphertext, "55221100", secret)).resolves.toBe(plaintext);
   });
 });

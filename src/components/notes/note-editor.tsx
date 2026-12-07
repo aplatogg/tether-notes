@@ -30,7 +30,10 @@ import { downloadText, exportNotesJson, noteToMarkdown, noteToTxt } from "@/lib/
 import { copyTextToClipboard } from "@/lib/notes/clipboard";
 import {
   createLockSecret,
+  decryptBodyWithKey,
   decryptLockedBody,
+  deriveLockedBodyKey,
+  encryptBodyWithKey,
   encryptLockedBody,
   isEncryptedBody,
 } from "@/lib/notes/lock";
@@ -126,6 +129,10 @@ export function NoteEditor({
   const [exportOpen, setExportOpen] = useState(false);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const encryptSeqRef = useRef(0);
+  const unlockedKeysRef = useRef<Record<string, { lockHash: string; key: CryptoKey }>>({});
+  const lastEncryptedBodyRef = useRef<Record<string, string>>({});
+  const activeNoteIdRef = useRef<string | null>(note?.id ?? null);
+  const titleInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!exportOpen) return;
@@ -137,6 +144,8 @@ export function NoteEditor({
   }, [exportOpen]);
 
   useEffect(() => {
+    activeNoteIdRef.current = note?.id ?? null;
+    encryptSeqRef.current += 1;
     queueMicrotask(() => {
       setShare(null);
       setShareError(null);
@@ -155,6 +164,59 @@ export function NoteEditor({
     note && note.lockHash && isEncryptedBody(note.body)
       ? (decryptedBodies[note.id] ?? "")
       : (note?.body ?? "");
+
+  // Refresh decrypted body when an unlocked note receives a remote Realtime ciphertext update.
+  useEffect(() => {
+    if (!note || locked || !note.lockHash || !isEncryptedBody(note.body)) return;
+    const cached = unlockedKeysRef.current[note.id];
+    if (!cached) return;
+    if (cached.lockHash !== note.lockHash) {
+      const targetId = note.id;
+      delete unlockedKeysRef.current[targetId];
+      delete lastEncryptedBodyRef.current[targetId];
+      queueMicrotask(() => {
+        setUnlocked((current) => {
+          const copy = { ...current };
+          delete copy[targetId];
+          return copy;
+        });
+        setUnlockedPins((current) => {
+          const copy = { ...current };
+          delete copy[targetId];
+          return copy;
+        });
+        setDecryptedBodies((current) => {
+          const copy = { ...current };
+          delete copy[targetId];
+          return copy;
+        });
+      });
+      return;
+    }
+    if (lastEncryptedBodyRef.current[note.id] === note.body) return;
+
+    let cancelled = false;
+    const targetId = note.id;
+    const ciphertext = note.body;
+    void decryptBodyWithKey(ciphertext, cached.key).then((plaintext) => {
+      if (cancelled || activeNoteIdRef.current !== targetId || plaintext === null) return;
+      lastEncryptedBodyRef.current[targetId] = ciphertext;
+      setDecryptedBodies((current) => ({ ...current, [targetId]: plaintext }));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [note, locked]);
+
+  // Sync uncontrolled title input on remote Realtime updates without disrupting active typing.
+  const currentNoteTitle = note?.title;
+  useEffect(() => {
+    const input = titleInputRef.current;
+    if (!input || currentNoteTitle === undefined) return;
+    if (document.activeElement !== input && input.value !== currentNoteTitle) {
+      input.value = currentNoteTitle;
+    }
+  }, [currentNoteTitle]);
 
   function noteSlug(target: Note): string {
     return (
@@ -185,11 +247,19 @@ export function NoteEditor({
   function handleBodyEdit(html: string) {
     if (!note) return;
     if (note.lockHash && activePin) {
-      setDecryptedBodies((current) => ({ ...current, [note.id]: html }));
+      const targetNoteId = note.id;
+      const lockHash = note.lockHash;
+      const cached = unlockedKeysRef.current[targetNoteId];
+      const cachedKey = cached && cached.lockHash === lockHash ? cached.key : null;
+      setDecryptedBodies((current) => ({ ...current, [targetNoteId]: html }));
       encryptSeqRef.current += 1;
       const seq = encryptSeqRef.current;
-      void encryptLockedBody(html, activePin, note.lockHash).then((ciphertext) => {
-        if (seq === encryptSeqRef.current) {
+      const encryptPromise = cachedKey
+        ? encryptBodyWithKey(html, cachedKey)
+        : encryptLockedBody(html, activePin, lockHash);
+      void encryptPromise.then((ciphertext) => {
+        if (seq === encryptSeqRef.current && activeNoteIdRef.current === targetNoteId) {
+          lastEncryptedBodyRef.current[targetNoteId] = ciphertext;
           onChange({ body: ciphertext });
         }
       });
@@ -215,35 +285,65 @@ export function NoteEditor({
 
     if (pinMode === "set") {
       const secret = await createLockSecret(pin);
-      const encrypted = await encryptLockedBody(displayBody, pin, secret);
+      const aesKey = await deriveLockedBodyKey(pin, secret);
+      const encrypted = await encryptBodyWithKey(displayBody, aesKey);
+      unlockedKeysRef.current[note.id] = { lockHash: secret, key: aesKey };
+      lastEncryptedBodyRef.current[note.id] = encrypted;
       setDecryptedBodies((current) => ({ ...current, [note.id]: displayBody }));
       setUnlockedPins((current) => ({ ...current, [note.id]: pin }));
       setUnlocked((current) => ({ ...current, [note.id]: true }));
       onChange({ lockHash: secret, body: encrypted, workspaceId: null });
     } else {
-      const plaintext = note.lockHash
-        ? await decryptLockedBody(note.body, pin, note.lockHash)
-        : null;
+      let aesKey: CryptoKey | null = null;
+      let plaintext: string | null = null;
+      if (note.lockHash && isEncryptedBody(note.body)) {
+        try {
+          aesKey = await deriveLockedBodyKey(pin, note.lockHash);
+          plaintext = await decryptBodyWithKey(note.body, aesKey);
+        } catch {
+          plaintext = null;
+        }
+      } else if (note.lockHash) {
+        plaintext = await decryptLockedBody(note.body, pin, note.lockHash);
+      }
       if (plaintext === null) {
         setPinError("Wrong PIN. Try again.");
         return;
       }
       if (pinMode === "unlock") {
+        if (!aesKey && note.lockHash) {
+          aesKey = await deriveLockedBodyKey(pin, note.lockHash);
+        }
+        if (aesKey && note.lockHash) {
+          unlockedKeysRef.current[note.id] = { lockHash: note.lockHash, key: aesKey };
+        }
         setDecryptedBodies((current) => ({ ...current, [note.id]: plaintext }));
         setUnlockedPins((current) => ({ ...current, [note.id]: pin }));
         setUnlocked((current) => ({ ...current, [note.id]: true }));
         // Transparently upgrade legacy unencrypted locked notes to AES-256-GCM.
         if (note.lockHash && !isEncryptedBody(note.body) && !readOnly) {
-          const encrypted = await encryptLockedBody(plaintext, pin, note.lockHash);
+          const encrypted = aesKey
+            ? await encryptBodyWithKey(plaintext, aesKey)
+            : await encryptLockedBody(plaintext, pin, note.lockHash);
+          lastEncryptedBodyRef.current[note.id] = encrypted;
           onChange({ body: encrypted });
+        } else if (isEncryptedBody(note.body)) {
+          lastEncryptedBodyRef.current[note.id] = note.body;
         }
       } else {
+        delete unlockedKeysRef.current[note.id];
+        delete lastEncryptedBodyRef.current[note.id];
         setDecryptedBodies((current) => {
           const copy = { ...current };
           delete copy[note.id];
           return copy;
         });
         setUnlockedPins((current) => {
+          const copy = { ...current };
+          delete copy[note.id];
+          return copy;
+        });
+        setUnlocked((current) => {
           const copy = { ...current };
           delete copy[note.id];
           return copy;
@@ -504,8 +604,9 @@ export function NoteEditor({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard?.writeText(share.url);
-                  setShare({ ...share, copied: true });
+                  void copyTextToClipboard(share.url).then((ok) => {
+                    if (ok) setShare((current) => (current ? { ...current, copied: true } : current));
+                  });
                 }}
               >
                 Copy
@@ -550,6 +651,7 @@ export function NoteEditor({
               <div className="editor-fields">
                 <label className="sr-only" htmlFor="note-title">Note title</label>
                 <input
+                  ref={titleInputRef}
                   key={`title-${note.id}`}
                   id="note-title"
                   className="title-input"

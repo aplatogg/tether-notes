@@ -112,4 +112,25 @@ describe("export/import JSON round-trip", () => {
     expect(md).toContain("[Rust](https://en.wikipedia.org/wiki/Rust_%28programming_language%29)");
     expect(md).toContain("![chart \\[v1\\]](https://example.com/a%281%29.png)");
   });
+
+  it("roundtrips noteToMarkdown -> parseImportFileContent preserving folder, reminder, title, tags cleanly", () => {
+    const original = makeNote({
+      title: "Project Alpha: v2.0",
+      folder: "Work/Q4",
+      reminderAt: "2026-12-20T09:30:00.000Z",
+      tags: ["planning", "urgent"],
+      body: "First line of body",
+    });
+
+    const md = noteToMarkdown(original);
+    const [reimported] = parseImportFileContent("project-alpha.md", md, "u1");
+
+    expect(reimported.title).toBe("Project Alpha: v2.0");
+    expect(reimported.folder).toBe("Work/Q4");
+    expect(reimported.reminderAt).toBe("2026-12-20T09:30:00.000Z");
+    expect(reimported.tags).toEqual(["planning", "urgent"]);
+    expect(reimported.body).toBe("First line of body");
+    expect(reimported.body).not.toContain("<!-- folder:");
+    expect(reimported.body).not.toContain("<!-- reminder:");
+  });
 });

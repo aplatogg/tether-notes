@@ -659,7 +659,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
   async function handleDuplicate(decryptedBody?: string) {
     if (!activeDraft) return;
-    flushCurrentDraft();
+    await flushCurrentDraft();
 
     try {
       const created = await workspace.createNote();
@@ -754,6 +754,7 @@ async function handleDeleteForever() {
     setSelectedTag(null);
     setSelectedId(null);
     setDraft(null);
+    setIsDirty(false);
     setMobilePane("list");
     setNavOpen(false);
     void workspace.refreshView();
@@ -1079,8 +1080,14 @@ async function handleDeleteForever() {
     }
 
     if (event.key === "Escape") {
-      setPaletteOpen(false);
-      setAccountOpen(false);
+      if (event.defaultPrevented) return;
+      if (paletteOpen || accountOpen || membersDialog || wsMenu) {
+        setPaletteOpen(false);
+        setAccountOpen(false);
+        setMembersDialog(null);
+        setWsMenu(null);
+        return;
+      }
       if (mobilePane === "editor") setMobilePane("list");
     }
   });

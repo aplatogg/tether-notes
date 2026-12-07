@@ -905,6 +905,11 @@ export function RichEditor({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const scrollWrapRef = useRef<HTMLDivElement>(null);
+  const onOpenNoteByIdRef = useRef(onOpenNoteById);
+
+  useEffect(() => {
+    onOpenNoteByIdRef.current = onOpenNoteById;
+  }, [onOpenNoteById]);
 
   function updateBubblePosition(instance: Editor) {
     if (readOnly || instance.state.selection.empty || !instance.isFocused) {
@@ -970,9 +975,9 @@ export function RichEditor({
         const anchor = (event.target as HTMLElement | null)?.closest("a[data-note-link]") as HTMLAnchorElement | null;
         if (!anchor) return false;
         const targetId = anchor.getAttribute("data-note-id") || anchor.getAttribute("href")?.replace(/^#note:/, "");
-        if (targetId && onOpenNoteById) {
+        if (targetId && onOpenNoteByIdRef.current) {
           event.preventDefault();
-          onOpenNoteById(targetId);
+          onOpenNoteByIdRef.current(targetId);
           return true;
         }
         return false;
