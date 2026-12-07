@@ -3672,7 +3672,10 @@ html[data-theme="dark"] .tag-button {
 
 .sketch-canvas {
   display: block;
-  width: 100%;
+  margin: 0 auto;
+  aspect-ratio: 960 / 580;
+  width: auto;
+  max-width: 100%;
   height: auto;
   max-height: 55vh;
   border-radius: 12px;

@@ -54,6 +54,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const autoSaveRef = useRef(false);
 
@@ -82,6 +83,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 
     const targetId = noteId ?? editingNoteId ?? undefined;
     setSaving(true);
+    setSaveError(null);
     try {
       const [firstLine, ...rest] = value.split(/\r?\n/);
       const title = firstLine.slice(0, 120);
@@ -91,13 +93,15 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
       if (targetId) {
         const existing = workspace.notes?.find((note) => note.id === targetId);
         if (
-          existing &&
-          !existing.deletedAt &&
-          !existing.lockHash &&
-          (!existing.shared || Boolean(existing.workspaceId))
+          !existing ||
+          existing.deletedAt ||
+          existing.lockHash ||
+          (existing.shared && !existing.workspaceId)
         ) {
-          await workspace.saveNote({ ...existing, title, body });
+          setSaveError("This note is locked, deleted, or read-only and cannot be updated.");
+          return;
         }
+        await workspace.saveNote({ ...existing, title, body });
       } else {
         const draft = await workspace.createNote();
         await workspace.saveNote({ ...draft, title, body });
@@ -155,6 +159,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
         aria-label="Quick note"
       />
 
+      {saveError ? <div className="storage-error" role="alert">{saveError}</div> : null}
       <div className="mini-actions">
         <span className="mini-hint">Ctrl+Enter to save · Esc to hide</span>
         {editingNoteId ? (
@@ -216,25 +221,43 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 export default function MiniPage() {
   const [client, setClient] = useState<SupabaseClient | null | undefined>(undefined);
   const [session, setSession] = useState<Session | null>(null);
+  const [sessionReady, setSessionReady] = useState(false);
 
   useEffect(() => installDesktopClipboardBridge(), []);
 
   useEffect(() => {
     const activeClient = getSupabaseBrowserClient();
     // Client resolution is a browser-only external system, so it runs after mount.
-    queueMicrotask(() => setClient(activeClient));
+    queueMicrotask(() => {
+      setClient(activeClient);
+      if (!activeClient) setSessionReady(true);
+    });
     if (!activeClient) return;
 
-    void activeClient.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data } = activeClient.auth.onAuthStateChange((_event, next) => setSession(next));
+    void activeClient.auth
+      .getSession()
+      .then(({ data }) => {
+        setSession(data.session);
+      })
+      .finally(() => setSessionReady(true));
+    const { data } = activeClient.auth.onAuthStateChange((_event, next) => {
+      setSession(next);
+      setSessionReady(true);
+    });
     return () => data.subscription.unsubscribe();
   }, []);
 
-  if (client === undefined) {
+  if (client === undefined || !sessionReady) {
     return <main className="mini-shell mini-loading">Loading…</main>;
   }
 
-  return <MiniWorkspace userId={session?.user.id ?? null} client={client} />;
+  return (
+    <MiniWorkspace
+      key={session?.user.id ?? "local"}
+      userId={session?.user.id ?? null}
+      client={client}
+    />
+  );
 }
 
 

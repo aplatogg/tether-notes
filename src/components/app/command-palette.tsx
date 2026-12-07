@@ -239,7 +239,7 @@ export function CommandPalette({
           onSelectWorkspace(ws.id);
         },
       })),
-      ...folders.slice(0, 12).map<PaletteEntry>((folder) => ({
+      ...folders.map<PaletteEntry>((folder) => ({
         id: `nav:folder-${folder}`,
         section: "Navigation",
         title: `Group: ${folder}`,
@@ -253,20 +253,17 @@ export function CommandPalette({
     ];
 
     const activeNotes = notes.filter((note) => note.deletedAt === null);
-    const noteEntries: PaletteEntry[] = activeNotes.slice(0, 60).map((note) => {
+    const noteEntries: PaletteEntry[] = activeNotes.map((note) => {
       const title = displayTitle(note);
-      const preview = note.lockHash
-        ? "Locked note"
-        : bodyToPlainText(note.body).slice(0, 90);
+      const plainBody = note.lockHash ? "" : bodyToPlainText(note.body);
+      const preview = note.lockHash ? "Locked note" : plainBody.slice(0, 90);
       return {
         id: `note:${note.id}`,
         section: "Notes",
         title,
         subtitle: [note.folder?.trim(), preview].filter(Boolean).join(" · "),
         icon: FileText,
-        keywords: `${title.toLowerCase()} ${note.tags.join(" ")} ${note.folder ?? ""} ${
-          note.lockHash ? "" : preview.toLowerCase()
-        }`,
+        keywords: `${title.toLowerCase()} ${note.tags.join(" ")} ${note.folder ?? ""} ${plainBody.toLowerCase()}`,
         run: () => {
           onClose();
           onSelectNote(note);
@@ -280,11 +277,23 @@ export function CommandPalette({
     }
 
     const terms = needle.split(/\s+/).filter(Boolean);
-    const all = [...noteEntries, ...actionEntries, ...navEntries];
-    return all.filter((entry) => {
+    const matchedNotes = noteEntries
+      .filter((entry) => {
+        const hay = `${entry.title.toLowerCase()} ${entry.subtitle?.toLowerCase() ?? ""} ${entry.keywords}`;
+        return terms.every((term) => hay.includes(term));
+      })
+      .slice(0, 60);
+    const matchedActions = actionEntries.filter((entry) => {
       const hay = `${entry.title.toLowerCase()} ${entry.subtitle?.toLowerCase() ?? ""} ${entry.keywords}`;
       return terms.every((term) => hay.includes(term));
     });
+    const matchedNav = navEntries
+      .filter((entry) => {
+        const hay = `${entry.title.toLowerCase()} ${entry.subtitle?.toLowerCase() ?? ""} ${entry.keywords}`;
+        return terms.every((term) => hay.includes(term));
+      })
+      .slice(0, 12);
+    return [...matchedNotes, ...matchedActions, ...matchedNav];
   }, [
     open,
     notes,

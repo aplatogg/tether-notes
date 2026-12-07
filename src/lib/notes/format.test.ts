@@ -97,5 +97,11 @@ describe("toggleChecklistLine", () => {
     expect(toggleChecklistLine("plain", 0)).toBe("plain");
     expect(toggleChecklistLine("- [ ] task", 5)).toBe("- [ ] task");
   });
+
+  it("toggles indented checklist lines while preserving indentation", () => {
+    const body = "- [ ] Parent\n  - [ ] Child";
+    const toggled = toggleChecklistLine(body, 1);
+    expect(toggled).toBe("- [ ] Parent\n  - [x] Child");
+  });
 });
 

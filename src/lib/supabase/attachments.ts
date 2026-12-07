@@ -154,9 +154,14 @@ export async function removeAttachment(
   client: SupabaseClient,
   attachment: NoteAttachment,
 ): Promise<void> {
+  // Delete the storage object BEFORE the note_attachments DB row so the RLS
+  // DELETE policy on storage.objects can still join note_attachments -> notes.
+  const { error: storageError } = await client.storage.from(BUCKET).remove([attachment.path]);
+  if (storageError && !/not found/i.test(storageError.message)) {
+    throw new Error(storageError.message);
+  }
   const { error } = await client.from("note_attachments").delete().eq("id", attachment.id);
   if (error) throw new Error(error.message);
-  await client.storage.from(BUCKET).remove([attachment.path]);
 }
 
 /** Short-lived signed URL for downloading/playing a private attachment. */

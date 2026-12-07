@@ -54,6 +54,8 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const speechRef = useRef<SpeechRecLike | null>(null);
+  const openRef = useRef(open);
+  const sessionIdRef = useRef(0);
 
   function stopTracks() {
     if (timerRef.current !== null) {
@@ -66,6 +68,11 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       // ignore
     }
     speechRef.current = null;
+    if (recorderRef.current) {
+      recorderRef.current.ondataavailable = null;
+      recorderRef.current.onstop = null;
+      recorderRef.current = null;
+    }
     if (streamRef.current) {
       for (const track of streamRef.current.getTracks()) track.stop();
       streamRef.current = null;
@@ -73,6 +80,8 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   }
 
   useEffect(() => {
+    openRef.current = open;
+    sessionIdRef.current += 1;
     if (!open) {
       stopTracks();
       return;
@@ -84,8 +93,19 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       setTranscript("");
       setError(null);
     });
-    return () => stopTracks();
-  }, [open]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      openRef.current = false;
+      window.removeEventListener("keydown", onKeyDown, true);
+      stopTracks();
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -100,8 +120,13 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       return;
     }
 
+    const sessionId = sessionIdRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      if (!openRef.current || sessionIdRef.current !== sessionId) {
+        for (const track of stream.getTracks()) track.stop();
+        return;
+      }
       streamRef.current = stream;
       const mime = pickAudioMime();
       const recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
@@ -110,6 +135,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
         if (event.data.size > 0) chunksRef.current.push(event.data);
       };
       recorder.onstop = () => {
+        if (!openRef.current || sessionIdRef.current !== sessionId) return;
         const finalMime = recorder.mimeType || mime || "audio/webm";
         const baseMime = finalMime.split(";")[0].trim() || "audio/webm";
         const blob = new Blob(chunksRef.current, { type: baseMime });
@@ -121,6 +147,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
         }
         const reader = new FileReader();
         reader.onload = () => {
+          if (!openRef.current || sessionIdRef.current !== sessionId) return;
           if (typeof reader.result === "string") {
             setAudioMime(baseMime);
             setAudioUrl(reader.result);

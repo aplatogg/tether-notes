@@ -62,8 +62,20 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
     activeStrokeRef.current = null;
     queueMicrotask(() => setHasStrokes(false));
     const timer = window.setTimeout(redrawAll, 0);
-    return () => window.clearTimeout(timer);
-  }, [open]);
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onClose();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [open, onClose]);
+
+  const activePointerIdRef = useRef<number | null>(null);
 
   if (!open) return null;
 
@@ -78,6 +90,9 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
   }
 
   function handlePointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    if (activePointerIdRef.current !== null) return;
+    activePointerIdRef.current = event.pointerId;
     event.currentTarget.setPointerCapture(event.pointerId);
     const pt = pointFromEvent(event);
     const stroke: Stroke = { color, size, eraser, points: [pt] };
@@ -88,13 +103,16 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
   }
 
   function handlePointerMove(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (activePointerIdRef.current !== event.pointerId) return;
     const stroke = activeStrokeRef.current;
     if (!stroke) return;
     stroke.points.push(pointFromEvent(event));
     redrawAll();
   }
 
-  function handlePointerUp() {
+  function handlePointerUp(event: React.PointerEvent<HTMLCanvasElement>) {
+    if (activePointerIdRef.current !== event.pointerId) return;
+    activePointerIdRef.current = null;
     activeStrokeRef.current = null;
   }
 

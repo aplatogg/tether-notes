@@ -74,13 +74,28 @@ export function saveFiredReminders(fired: ReadonlySet<string>): void {
   }
 }
 
-export async function notifyDue(note: Note): Promise<void> {
-  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
+export async function notifyDue(note: Note): Promise<boolean> {
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") return false;
   const title = note.lockHash ? "Locked note reminder" : (note.title.trim() || "Reminder");
-  new Notification(`⏰ ${title}`, {
+  const options = {
     body: "Reminder from Tether Notes",
     tag: `reminder-${note.id}`,
-  });
+  };
+  try {
+    new Notification(`⏰ ${title}`, options);
+    return true;
+  } catch {
+    if (typeof navigator !== "undefined" && navigator.serviceWorker) {
+      try {
+        const reg = await navigator.serviceWorker.ready;
+        await reg.showNotification(`⏰ ${title}`, options);
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }
 }
 
 export async function ensureNotificationPermission(): Promise<NotificationPermission> {

@@ -37,6 +37,10 @@ describe("highlight helpers", () => {
     expect(extractHighlights(html)).toEqual([
       { index: 0, text: "one two", color: "blue" },
     ]);
+
+    expect(
+      extractHighlights('<p><mark data-color="yellow">un</mark><strong><mark data-color="yellow">believable</mark></strong></p>'),
+    ).toEqual([{ index: 0, text: "unbelievable", color: "yellow" }]);
   });
 
   it("merges adjacent text nodes that share a highlight", () => {

@@ -2,7 +2,8 @@ import DOMPurify from "dompurify";
 import { parseBlocks, parseInline } from "@/lib/notes/format";
 import { normalizeHighlightColor } from "@/lib/notes/highlight-colors";
 
-const HTML_PATTERN = /^\s*<[a-z][\s\S]*>/i;
+const HTML_PATTERN =
+  /^\s*<(?:p|div|h[1-6]|ul|ol|li|blockquote|pre|code|table|thead|tbody|tr|th|td|hr|br|img|audio|a|strong|em|u|s|mark|span|label|input|details|summary)(?:[\s/>]|$)/i;
 
 /** Notes written by the rich editor store HTML; older notes store markdown. */
 export function isHtmlBody(body: string): boolean {
@@ -33,7 +34,9 @@ function inlineToHtml(text: string): string {
 
 /** Converts the legacy markdown subset into editor HTML. */
 export function markdownToHtml(body: string): string {
-  if (isHtmlBody(body)) return body;
+  if (isHtmlBody(body)) {
+    return typeof window !== "undefined" ? sanitizeHtml(body) : body;
+  }
   if (!body.trim()) return "<p></p>";
 
   const blocks = parseBlocks(body);
@@ -110,7 +113,7 @@ function isSafeRelativeUrl(trimmed: string): boolean {
   return !HAS_SCHEME.test(trimmed);
 }
 
-function isSafeHref(value: string): boolean {
+export function isSafeHref(value: string): boolean {
   const trimmed = value.trim();
   if (PROTOCOL_RELATIVE.test(trimmed)) return false;
   if (SAFE_HREF_SCHEME.test(trimmed)) return true;
@@ -118,13 +121,18 @@ function isSafeHref(value: string): boolean {
   return isSafeRelativeUrl(trimmed);
 }
 
-function isSafeImgSrc(value: string): boolean {
+export function isSafePdfHref(value: string): boolean {
+  const trimmed = value.trim();
+  return SAFE_PDF_HREF_SCHEME.test(trimmed);
+}
+
+export function isSafeImgSrc(value: string): boolean {
   const trimmed = value.trim();
   if (SAFE_IMG_SRC_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
 
-function isSafeAudioSrc(value: string): boolean {
+export function isSafeAudioSrc(value: string): boolean {
   const trimmed = value.trim();
   if (SAFE_AUDIO_SRC_SCHEME.test(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
@@ -233,6 +241,7 @@ export function sanitizeHtml(html: string): string {
   if (!purify) return "";
 
   return purify.sanitize(html, {
+    ADD_DATA_URI_TAGS: ["a"],
     ALLOWED_TAGS: [
       "p", "h1", "h2", "h3", "h4", "strong", "em", "u", "s", "code", "pre",
       "ul", "ol", "li", "blockquote", "br", "hr", "a", "img", "mark", "audio",

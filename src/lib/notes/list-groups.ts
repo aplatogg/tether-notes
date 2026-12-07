@@ -37,10 +37,11 @@ export function groupNotesByTime(
     return [{ key: "all", label: "", notes }];
   }
 
+  const now = new Date(nowMs);
   const todayStart = startOfLocalDay(nowMs);
-  const yesterdayStart = todayStart - 86_400_000;
-  const sevenDaysStart = todayStart - 7 * 86_400_000;
-  const thirtyDaysStart = todayStart - 30 * 86_400_000;
+  const yesterdayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1).getTime();
+  const sevenDaysStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 7).getTime();
+  const thirtyDaysStart = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 30).getTime();
 
   const pinned: Note[] = [];
   const today: Note[] = [];

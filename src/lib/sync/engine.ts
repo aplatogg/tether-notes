@@ -28,6 +28,7 @@ export interface SyncAdapter {
     onRemoteNote: (note: Note) => void | Promise<void>,
     onError: (error: unknown) => void,
     onRemoteDelete?: (noteId: string) => void | Promise<void>,
+    onWorkspaceChange?: () => void | Promise<void>,
   ) => (() => void | Promise<void>) | Promise<() => void | Promise<void>>;
 }
 
@@ -72,6 +73,9 @@ private readonly now: () => string;
   private releaseSubscription: (() => void | Promise<void>) | null = null;
   private subscriptionInFlight: Promise<void> | null = null;
   private stopping = false;
+  private active = false;
+  private runToken = 0;
+  private resyncNeeded = false;
   private pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private lastPullAt = 0;
 
@@ -121,7 +125,12 @@ this.isOnline =
   }
 
 async start(): Promise<void> {
+    this.active = true;
+    const token = ++this.runToken;
     await this.sync();
+    if (!this.active || token !== this.runToken || this.stopping) {
+      return;
+    }
 
     // Background refresh: realtime channels can silently drop (sleep, NAT
     // timeout, missed WAL slot), leaving a stale list until the next user action.
@@ -132,6 +141,9 @@ async start(): Promise<void> {
   }
 
 async stop(): Promise<void> {
+    this.active = false;
+    this.runToken += 1;
+    this.resyncNeeded = false;
     this.stopping = true;
     this.removeConnectionListeners();
     this.stopPolling();
@@ -167,9 +179,11 @@ async stop(): Promise<void> {
               note.workspaceId && note.userId !== this.userId
                 ? { ...note, sharedFor: this.userId }
                 : note;
-            await this.repository.mergeRemote(tagged);
+            const mergeResult = await this.repository.mergeRemote(tagged);
             await this.refreshPendingState();
-            for (const listener of this.remoteListeners) listener({ type: "note", note: tagged });
+            if (mergeResult === "applied") {
+              for (const listener of this.remoteListeners) listener({ type: "note", note: tagged });
+            }
           },
           (error) => {
             if (this.stopping) return;
@@ -195,7 +209,13 @@ async stop(): Promise<void> {
               await this.repository.hardDelete(noteId);
             }
             await this.refreshPendingState();
-            for (const listener of this.remoteListeners) listener({ type: "delete", noteId });
+            if (!pending) {
+              for (const listener of this.remoteListeners) listener({ type: "delete", noteId });
+            }
+          },
+          () => {
+            if (this.stopping || !this.active) return;
+            void this.sync();
           },
         );
       } catch (error) {
@@ -280,10 +300,18 @@ async stop(): Promise<void> {
 
   async sync(): Promise<void> {
     if (this.syncPromise) {
+      this.resyncNeeded = true;
       return this.syncPromise;
     }
 
-    this.syncPromise = this.runSync().finally(() => {
+    const run = async () => {
+      do {
+        this.resyncNeeded = false;
+        await this.runSync();
+      } while (this.resyncNeeded && !this.stopping);
+    };
+
+    this.syncPromise = run().finally(() => {
       this.syncPromise = null;
     });
 
@@ -390,6 +418,15 @@ async stop(): Promise<void> {
         }
 
         await this.repository.removeMutation(mutation.noteId, mutation.operationId);
+        const syncedNote = await this.repository.get(mutation.noteId);
+        if (syncedNote && this.lastPull) {
+          const index = this.lastPull.findIndex((item) => item.id === syncedNote.id);
+          if (index >= 0) {
+            this.lastPull[index] = syncedNote;
+          } else {
+            this.lastPull.push(syncedNote);
+          }
+        }
       } catch (error) {
         const title = (mutation.payload.title || "Untitled").trim().slice(0, 48);
         const detail = errorMessage(error);

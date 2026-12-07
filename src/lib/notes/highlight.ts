@@ -115,15 +115,18 @@ function textFromMarkup(inner: string): string {
 export function extractHighlights(html: string): NoteHighlight[] {
   const highlights: NoteHighlight[] = [];
   let lastEnd = -1;
+  let lastTrailingSpace = false;
 
   for (const match of html.matchAll(MARK_PATTERN)) {
     const color = normalizeHighlightColor(COLOR_ATTR.exec(match[1] ?? "")?.[1]);
     const rawInner = match[2] ?? "";
+    const stripped = rawInner.replace(/<[^>]+>/g, "");
     const text = textFromMarkup(rawInner);
     const matchStart = match.index ?? 0;
     const matchEnd = matchStart + match[0].length;
     if (!text) {
       lastEnd = matchEnd;
+      lastTrailingSpace = /\s$/.test(stripped);
       continue;
     }
 
@@ -137,9 +140,10 @@ export function extractHighlights(html: string): NoteHighlight[] {
       between !== null &&
       /^(?:<\/?(?:strong|b|em|i|u|s|del|code|a|span)\b[^>]*>)*$/i.test(between)
     ) {
-      const joiner = /^\s/.test(rawInner.replace(/<[^>]+>/g, "")) ? " " : " ";
+      const joiner = lastTrailingSpace || /^\s/.test(stripped) ? " " : "";
       previous.text = `${previous.text}${joiner}${text}`.replace(/\s+/g, " ").trim();
       lastEnd = matchEnd;
+      lastTrailingSpace = /\s$/.test(stripped);
       continue;
     }
 
@@ -149,6 +153,7 @@ export function extractHighlights(html: string): NoteHighlight[] {
       color,
     });
     lastEnd = matchEnd;
+    lastTrailingSpace = /\s$/.test(stripped);
   }
 
   return highlights;

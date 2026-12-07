@@ -133,4 +133,33 @@ describe("export/import JSON round-trip", () => {
     expect(reimported.body).not.toContain("<!-- folder:");
     expect(reimported.body).not.toContain("<!-- reminder:");
   });
+
+  it("handles nested lists, multi-paragraph blockquotes, table pipes, and normalizes timestamps", () => {
+    const md = htmlToMarkdown(
+      '<blockquote><p>Line A</p><p>Line B</p></blockquote><ul><li><p>Parent</p><ul><li><p>Child</p></li></ul></li></ul><table><tr><th>Col | 1</th></tr><tr><td>Val | 1</td></tr></table>',
+    );
+    expect(md).toContain("> Line A");
+    expect(md).toContain("> Line B");
+    expect(md).toContain("- Parent\n  - Child");
+    expect(md).toContain("Col \\| 1");
+    expect(md).toContain("Val \\| 1");
+
+    const bundle = JSON.stringify({
+      app: "tether-notes",
+      version: 1,
+      exportedAt: "2026-12-07T00:00:00Z",
+      notes: [
+        {
+          ...makeNote(),
+          createdAt: "2026-12-01 09:00:00Z",
+          updatedAt: "2026-12-01 09:30:00Z",
+          reminderAt: "2026-12-10 10:00:00Z",
+        },
+      ],
+    });
+    const [imported] = parseImportJson(bundle);
+    expect(imported.createdAt).toBe("2026-12-01T09:00:00.000Z");
+    expect(imported.updatedAt).toBe("2026-12-01T09:30:00.000Z");
+    expect(imported.reminderAt).toBe("2026-12-10T10:00:00.000Z");
+  });
 });

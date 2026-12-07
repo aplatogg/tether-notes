@@ -1,6 +1,6 @@
 import { z } from "zod";
 import type { Note } from "./types";
-import { bodyToPlainText, isHtmlBody } from "./rich";
+import { bodyToPlainText, isHtmlBody, sanitizeHtml } from "./rich";
 
 /* ---------- Markdown export ---------- */
 
@@ -53,6 +53,12 @@ export function htmlToMarkdown(html: string): string {
               .replace(/([[\]])/gu, "\\$1");
             return void (out += `![${alt}](${src})`);
           }
+          case "audio": {
+            const duration = node.getAttribute("data-duration");
+            const transcript = node.getAttribute("data-transcript")?.trim();
+            const label = duration ? `[Voice note (${duration}s)]` : "[Voice note]";
+            return void (out += transcript ? `${label} ${transcript}` : label);
+          }
           case "br":
             return void (out += "  \n");
           default:
@@ -61,6 +67,48 @@ export function htmlToMarkdown(html: string): string {
       }
     });
     return out;
+  };
+
+  const renderList = (listEl: Element, depth = 0): string => {
+    const indent = "  ".repeat(depth);
+    const ordered = listEl.tagName.toLowerCase() === "ol";
+    const items = [...listEl.querySelectorAll(":scope > li")].map((li, index) => {
+      const isTask =
+        listEl.getAttribute("data-type") === "taskList" || li.hasAttribute("data-checked");
+      const checked = li.getAttribute("data-checked") === "true";
+      const prefix = ordered
+        ? `${index + 1}. `
+        : isTask
+          ? `- [${checked ? "x" : " "}] `
+          : "- ";
+
+      const textParts: string[] = [];
+      const nestedParts: string[] = [];
+      li.childNodes.forEach((child) => {
+        if (child.nodeType === Node.ELEMENT_NODE) {
+          const el = child as Element;
+          const tag = el.tagName.toLowerCase();
+          if (tag === "ul" || tag === "ol") {
+            nestedParts.push(renderList(el, depth + 1));
+            return;
+          }
+          if (tag === "p") {
+            const t = inline(el).trim();
+            if (t) textParts.push(t);
+            return;
+          }
+        }
+        const t =
+          child.nodeType === Node.TEXT_NODE
+            ? (child.textContent ?? "").replace(/\s+/gu, " ").trim()
+            : inline(child as Element).trim();
+        if (t) textParts.push(t);
+      });
+
+      const line = `${indent}${prefix}${textParts.join(" ")}`.trimEnd();
+      return nestedParts.length > 0 ? `${line}\n${nestedParts.join("\n")}` : line;
+    });
+    return items.join("\n");
   };
 
   const block = (el: Element): string => {
@@ -73,28 +121,23 @@ export function htmlToMarkdown(html: string): string {
         return `\n### ${inline(el).trim()}\n`;
       case "p":
         return `${inline(el).trim()}\n`;
-      case "blockquote":
-        return `${inline(el).trim().split("\n").map((line) => `> ${line}`).join("\n")}\n`;
+      case "blockquote": {
+        const inner =
+          el.children.length > 0
+            ? [...el.children].map(block).join("\n").trim()
+            : inline(el).trim();
+        return `${inner.split("\n").map((line) => (line ? `> ${line}` : ">")).join("\n")}\n`;
+      }
       case "pre":
         return `\n\`\`\`\n${(el.textContent ?? "").replace(/\n$/u, "")}\n\`\`\`\n`;
-      case "ul": {
-        const items = [...el.querySelectorAll(":scope > li")].map((li) => {
-          const isTask = el.getAttribute("data-type") === "taskList" || li.hasAttribute("data-checked");
-          const checked = li.getAttribute("data-checked") === "true";
-          const text = inline(li).trim();
-          return isTask ? `- [${checked ? "x" : " "}] ${text}` : `- ${text}`;
-        });
-        return `${items.join("\n")}\n`;
-      }
-      case "ol": {
-        const items = [...el.querySelectorAll(":scope > li")].map(
-          (li, index) => `${index + 1}. ${inline(li).trim()}`,
-        );
-        return `${items.join("\n")}\n`;
-      }
+      case "ul":
+      case "ol":
+        return `${renderList(el)}\n`;
       case "table": {
         const rows = [...el.querySelectorAll("tr")].map((tr) =>
-          [...tr.querySelectorAll("th,td")].map((cell) => inline(cell).trim()).join(" | "),
+          [...tr.querySelectorAll("th,td")]
+            .map((cell) => inline(cell).trim().replace(/\|/g, "\\|").replace(/\n+/g, " "))
+            .join(" | "),
         );
         if (rows.length === 0) return "";
         const header = rows[0];
@@ -106,7 +149,17 @@ export function htmlToMarkdown(html: string): string {
     }
   };
 
-  return [...doc.body.children].map(block).join("\n").replace(/\n{3,}/gu, "\n\n").trim() + "\n";
+  const parts = [...doc.body.childNodes].map((node) => {
+    if (node.nodeType === Node.TEXT_NODE) {
+      return (node.textContent ?? "").trim();
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      return block(node as Element);
+    }
+    return "";
+  });
+
+  return parts.join("\n").replace(/\n{3,}/gu, "\n\n").trim() + "\n";
 }
 
 export function noteToMarkdown(note: Note): string {
@@ -167,13 +220,29 @@ export function exportNotesJson(notes: readonly Note[]): string {
   );
 }
 
+function normalizeIsoTimestamp(value: string | null | undefined): string | null {
+  if (!value) return null;
+  const parsed = Date.parse(value);
+  if (Number.isNaN(parsed)) return null;
+  return new Date(parsed).toISOString();
+}
+
 export function parseImportJson(text: string): Note[] {
   const parsed = exportFileSchema.parse(JSON.parse(text));
+  const now = new Date().toISOString();
   return parsed.notes.map((value) => {
     const note = importNoteSchema.parse(value) as Note;
+    const body =
+      isHtmlBody(note.body) && typeof window !== "undefined"
+        ? sanitizeHtml(note.body)
+        : note.body;
     return {
       ...note,
-      deletedAt: note.deletedAt ?? null,
+      body,
+      createdAt: normalizeIsoTimestamp(note.createdAt) ?? now,
+      updatedAt: normalizeIsoTimestamp(note.updatedAt) ?? now,
+      deletedAt: normalizeIsoTimestamp(note.deletedAt),
+      reminderAt: normalizeIsoTimestamp(note.reminderAt),
       syncStatus: "pending",
       lastSyncError: undefined,
     };
@@ -187,7 +256,7 @@ export function downloadText(filename: string, text: string, mime = "application
   anchor.href = url;
   anchor.download = filename;
   anchor.click();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
 export function notePlainText(note: Note): string {
@@ -240,9 +309,9 @@ export function parseImportFileContent(
         }
         const reminderMatch = /^\s*<!--\s*reminder:\s*([^\n]+?)\s*-->\n?/i.exec(bodyText);
         if (reminderMatch) {
-          const candidate = reminderMatch[1].trim();
-          if (!reminderAt && !Number.isNaN(Date.parse(candidate))) {
-            reminderAt = candidate;
+          const normalizedReminder = normalizeIsoTimestamp(reminderMatch[1].trim());
+          if (!reminderAt && normalizedReminder) {
+            reminderAt = normalizedReminder;
           }
           bodyText = bodyText.slice(reminderMatch[0].length);
           matched = true;

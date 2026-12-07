@@ -355,6 +355,22 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     selectedFolder ??
     (folderCleared || scope !== "all" || !hasPersonalDefaultGroup ? null : DEFAULT_GROUP);
 
+  const calendarScopedNotes = useMemo(
+    () =>
+      filterNotes(notesWithDraft, {
+        scope,
+        query,
+        tag: selectedTag ?? undefined,
+        folder: effectiveFolder ?? undefined,
+        shareGroup: scope === "shared" ? (selectedShareGroup ?? undefined) : undefined,
+        workspace:
+          selectedWorkspace === "personal"
+            ? null
+            : (selectedWorkspace ?? undefined),
+      }),
+    [notesWithDraft, query, scope, selectedTag, effectiveFolder, selectedShareGroup, selectedWorkspace],
+  );
+
   const filteredNotes = useMemo(
     () =>
       sortNotes(
@@ -510,12 +526,12 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
       window.clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
-    lastFlushedRevisionRef.current = revision;
     try {
       const saved = await workspace.saveNote({
         ...candidate,
         tags: normalizeTags(candidate.tags),
       });
+      lastFlushedRevisionRef.current = revision;
 
       if (draftRevision.current === revision && selectedId === saved.id) {
         setDraft(saved);
@@ -700,7 +716,12 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   }
 
   async function handleDelete() {
-    if (!activeDraft || !window.confirm("Delete this note? It will be removed from every synced device.")) {
+    if (!activeDraft) return;
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
+    if (!window.confirm("Delete this note? It will be removed from every synced device.")) {
       return;
     }
 
@@ -744,6 +765,7 @@ async function handleDeleteForever() {
       setDraft(null);
       setSelectedId(null);
       setIsDirty(false);
+      setMobilePane("list");
     } catch {
       // The workspace surfaces storage errors.
     }
@@ -963,7 +985,15 @@ async function handleDeleteForever() {
   }
 
   function handleShareGroupSelect(group: string) {
+    void flushCurrentDraft();
     setSelectedShareGroup(group || null);
+    setSelectedFolder(null);
+    setFolderCleared(true);
+    setSelectedTag(null);
+    setCalendarDay(null);
+    setSelectedId(null);
+    setDraft(null);
+    setIsDirty(false);
     if (scope !== "shared") setScope("shared");
     setMobilePane("list");
     setNavOpen(false);
@@ -983,7 +1013,9 @@ async function handleDeleteForever() {
   }
 
   function handleExport() {
-    const own = (notesWithDraft ?? []).filter((note) => !note.shared);
+    const own = (notesWithDraft ?? []).filter(
+      (note) => !note.shared && (!userId || !note.userId || note.userId === userId),
+    );
     const stamp = new Date().toISOString().slice(0, 10);
     downloadText(`tether-notes-${stamp}.json`, exportNotesJson(own));
   }
@@ -1017,7 +1049,7 @@ async function handleDeleteForever() {
   // Fire local notifications for due reminders.
   useEffect(() => {
     if (!workspace.notes) return;
-    const check = () => {
+    const check = async () => {
       const now = new Date();
       const { fired, changed } = reconcileFiredReminders(
         workspace.notes ?? [],
@@ -1025,16 +1057,22 @@ async function handleDeleteForever() {
         now,
       );
       const due = dueReminders(workspace.notes ?? [], now, fired);
-      due.forEach((note) => {
-        const key = reminderKey(note);
-        if (key) fired.add(key);
-        void notifyDue(note);
-      });
+      let added = false;
+      for (const note of due) {
+        const dispatched = await notifyDue(note);
+        if (dispatched) {
+          const key = reminderKey(note);
+          if (key) {
+            fired.add(key);
+            added = true;
+          }
+        }
+      }
       // Persist on a fired reminder or whenever pruning/migration rewrote the set.
-      if (changed || due.length > 0) saveFiredReminders(fired);
+      if (changed || added) saveFiredReminders(fired);
     };
-    check();
-    const timer = window.setInterval(check, 30_000);
+    void check();
+    const timer = window.setInterval(() => void check(), 30_000);
     return () => window.clearInterval(timer);
   }, [workspace.notes]);
 
@@ -1088,6 +1126,9 @@ async function handleDeleteForever() {
         setWsMenu(null);
         return;
       }
+      if (document.querySelector("[role=\"dialog\"], .modal-backdrop, .pin-backdrop, .sketch-modal, .voice-modal")) {
+        return;
+      }
       if (mobilePane === "editor") setMobilePane("list");
     }
   });
@@ -1099,7 +1140,7 @@ async function handleDeleteForever() {
 
   async function handleSignOut() {
     if (!onSignOut) return;
-    flushCurrentDraft();
+    await flushCurrentDraft();
     setIsSigningOut(true);
 
     try {
@@ -1762,7 +1803,7 @@ async function handleDeleteForever() {
               selectedFolder={effectiveFolder}
               showCalendar={showCalendar}
               calendarDay={calendarDay}
-              calendarNotes={notesWithDraft}
+              calendarNotes={calendarScopedNotes}
               onSelect={handleSelect}
               onTagSelect={handleTagSelect}
               onFolderSelect={handleFolderSelect}
@@ -1793,6 +1834,11 @@ async function handleDeleteForever() {
               folders={folders}
               workspaces={workspaces}
               onChange={handleDraftChange}
+              onCommitNoteBody={(noteId, body) => {
+                const target = (workspace.notes ?? []).find((n) => n.id === noteId);
+                if (!target || target.deletedAt || (target.shared && !target.workspaceId)) return;
+                void workspace.saveNote({ ...target, body });
+              }}
               onSave={flushCurrentDraft}
               onDuplicate={(decryptedBody) => void handleDuplicate(decryptedBody)}
               onTogglePin={handleTogglePin}
@@ -1963,6 +2009,7 @@ function CloudWorkspace({
 
   return (
     <NotesWorkspace
+      key={session.user.id}
       userId={session.user.id}
       email={session.user.email ?? null}
       adapter={adapter}

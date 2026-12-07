@@ -186,4 +186,18 @@ describe("sanitizeHtml hardening", () => {
     expect(clean).not.toContain("src=");
     expect(clean).not.toContain("evil.example");
   });
+
+  it("preserves inline PDF data URIs while stripping non-PDF data URIs on links", () => {
+    const clean = sanitizeHtml(
+      '<p><a href="data:application/pdf;base64,JVBERi0xLjQK" download="doc.pdf" data-pdf-download="true">PDF</a><a href="data:text/html;base64,PHNjcmlwdD5hbGVydCgxKTwvc2NyaXB0Pg==">XSS</a></p>',
+    );
+    expect(clean).toContain('href="data:application/pdf;base64,JVBERi0xLjQK"');
+    expect(clean).not.toContain("data:text/html");
+  });
+
+  it("does not misclassify plain text starting with <email> or <T> as HTML", () => {
+    expect(isHtmlBody("<user@example.com> hello")).toBe(false);
+    expect(isHtmlBody("<T> generic type")).toBe(false);
+    expect(isHtmlBody("<p>Real HTML</p>")).toBe(true);
+  });
 });

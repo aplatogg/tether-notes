@@ -157,7 +157,7 @@ function prefixFor(type: BlockType | "paragraph", line: string, position: number
     case "bullet":
       return "- ";
     case "checklist": {
-      const existing = CHECKLIST.exec(line);
+      const existing = CHECKLIST.exec(line.replace(/^[ \t]*/, ""));
       return existing ? `- [${existing[1].toLowerCase() === "x" ? "x" : " "}] ` : "- [ ] ";
     }
     case "ordered":
@@ -301,11 +301,13 @@ export function toggleChecklistLine(body: string, lineIndex: number): string {
   const line = lines[lineIndex];
   if (line === undefined) return body;
 
-  const match = CHECKLIST.exec(line);
+  const indentMatch = /^([ \t]*)/.exec(line);
+  const indent = indentMatch ? indentMatch[1] : "";
+  const match = CHECKLIST.exec(line.slice(indent.length));
   if (!match) return body;
 
   const nextMark = match[1].toLowerCase() === "x" ? " " : "x";
-  lines[lineIndex] = `- [${nextMark}] ${match[2]}`;
+  lines[lineIndex] = `${indent}- [${nextMark}] ${match[2]}`;
   return lines.join("\n");
 }
 
@@ -315,7 +317,7 @@ export function checklistProgress(body: string): { done: number; total: number }
   let total = 0;
 
   for (const line of body.split(/\r?\n/)) {
-    const match = CHECKLIST.exec(line);
+    const match = CHECKLIST.exec(line.replace(/^[ \t]*/, ""));
     if (!match) continue;
     total += 1;
     if (match[1].toLowerCase() === "x") done += 1;

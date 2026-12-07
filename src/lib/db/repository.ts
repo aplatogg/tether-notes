@@ -119,10 +119,7 @@ export class NotesRepository {
         : await this.database.notes
             .where("workspaceIndex")
             .equals(1)
-            .filter(
-              (note) =>
-                note.ownerKey === ownKey || note.sharedFor === ownerId || !note.sharedFor,
-            )
+            .filter((note) => note.ownerKey === ownKey || note.sharedFor === ownerId)
             .toArray();
 
     // A note can match several buckets (own + workspace, own + shared):
@@ -166,7 +163,7 @@ export class NotesRepository {
         });
         const mutation: OutboxMutation = {
           noteId: saved.id,
-          userId: saved.workspaceId ? WORKSPACE_MUTATION_OWNER : saved.userId,
+          userId: saved.sharedFor ?? saved.userId,
           kind: "upsert",
           payload: saved,
           operationId,
@@ -209,7 +206,7 @@ export class NotesRepository {
         });
         const mutation: OutboxMutation = {
           noteId: saved.id,
-          userId: saved.workspaceId ? WORKSPACE_MUTATION_OWNER : saved.userId,
+          userId: saved.sharedFor ?? saved.userId,
           kind: "delete",
           payload: saved,
           operationId,
@@ -390,7 +387,7 @@ export class NotesRepository {
         });
         const mutation: OutboxMutation = {
           noteId: restored.id,
-          userId: restored.workspaceId ? WORKSPACE_MUTATION_OWNER : restored.userId,
+          userId: restored.sharedFor ?? restored.userId,
           kind: "upsert",
           payload: restored,
           operationId,
@@ -496,12 +493,10 @@ export class NotesRepository {
         const workspaceDeleted = await this.database.notes
           .where("workspaceIndex")
           .equals(1)
+          .filter((note) => note.sharedFor === ownerId)
           .delete();
         const mutationsDeleted = await this.database.outbox
-          .filter(
-            (mutation) =>
-              mutation.userId === ownerId || mutation.userId === WORKSPACE_MUTATION_OWNER,
-          )
+          .filter((mutation) => mutation.userId === ownerId)
           .delete();
 
         return { notesDeleted: notesDeleted + sharedDeleted + workspaceDeleted, mutationsDeleted };
@@ -526,10 +521,7 @@ export class NotesRepository {
 
       for (const row of rows) {
         if (remoteIds.has(row.id) || pendingIds.has(row.id)) continue;
-        const visibleToUser =
-          row.ownerKey === ownerKey ||
-          row.sharedFor === ownerId ||
-          (row.workspaceIndex === 1 && !row.sharedFor);
+        const visibleToUser = row.ownerKey === ownerKey || row.sharedFor === ownerId;
         if (!visibleToUser) continue;
         await this.database.notes.delete(row.id);
         removed += 1;
@@ -552,10 +544,7 @@ export class NotesRepository {
               .filter((mutation) => mutation.userId === null)
               .toArray()
           : await this.database.outbox
-              .filter(
-                (mutation) =>
-                  mutation.userId === ownerId || mutation.userId === WORKSPACE_MUTATION_OWNER,
-              )
+              .filter((mutation) => mutation.userId === ownerId)
               .toArray();
     }
 

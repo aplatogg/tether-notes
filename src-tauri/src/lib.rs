@@ -1,16 +1,36 @@
 use std::fs;
+use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const MAIN_LABEL: &str = "main";
 const MINI_LABEL: &str = "mini";
 const MAX_LOCAL_BACKUP_BYTES: usize = 50 * 1024 * 1024;
+static BACKUP_TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn write_atomic_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), String> {
+    let seq = BACKUP_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("backup.json");
+    let tmp_path = target.with_file_name(format!(".{file_name}.{pid}.{seq}.tmp"));
+
+    fs::write(&tmp_path, bytes)
+        .map_err(|err| format!("failed to write temporary backup file: {err}"))?;
+    let finalize = fs::rename(&tmp_path, target)
+        .or_else(|_| fs::copy(&tmp_path, target).map(|_| ()));
+    let _ = fs::remove_file(&tmp_path);
+    finalize.map_err(|err| format!("failed to finalize backup file: {err}"))
+}
 
 #[tauri::command]
 fn save_local_backup(
     app: tauri::AppHandle,
     payload: String,
     date_stamp: Option<String>,
+    account_scope: Option<String>,
 ) -> Result<String, String> {
     if payload.len() > MAX_LOCAL_BACKUP_BYTES {
         return Err(format!(
@@ -27,14 +47,20 @@ fn save_local_backup(
     fs::create_dir_all(&backup_dir)
         .map_err(|err| format!("failed to create backup directory: {err}"))?;
 
-    let live_path = backup_dir.join("tether-notes-live.json");
-    let tmp_path = backup_dir.join("tether-notes-live.json.tmp");
-    fs::write(&tmp_path, payload.as_bytes())
-        .map_err(|err| format!("failed to write temporary backup file: {err}"))?;
-    fs::rename(&tmp_path, &live_path)
-        .or_else(|_| fs::copy(&tmp_path, &live_path).map(|_| ()))
-        .map_err(|err| format!("failed to finalize live backup file: {err}"))?;
-    let _ = fs::remove_file(&tmp_path);
+    let safe_scope: String = account_scope
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    let suffix = if safe_scope.is_empty() {
+        String::new()
+    } else {
+        format!("-{safe_scope}")
+    };
+
+    let live_path = backup_dir.join(format!("tether-notes-live{suffix}.json"));
+    write_atomic_file(&live_path, payload.as_bytes())?;
 
     if let Some(raw_date) = date_stamp {
         let safe_date: String = raw_date
@@ -43,8 +69,8 @@ fn save_local_backup(
             .take(10)
             .collect();
         if safe_date.len() == 10 {
-            let daily_path = backup_dir.join(format!("tether-notes-{safe_date}.json"));
-            let _ = fs::write(daily_path, payload.as_bytes());
+            let daily_path = backup_dir.join(format!("tether-notes-{safe_date}{suffix}.json"));
+            write_atomic_file(&daily_path, payload.as_bytes())?;
         }
     }
 
@@ -233,7 +259,7 @@ fn copy_to_clipboard(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (window, text, html);
-        Ok(())
+        Err("Desktop clipboard bridge is only available on Windows".into())
     }
 }
 

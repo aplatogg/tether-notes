@@ -142,11 +142,11 @@ export function useNotesWorkspace(
       return;
     }
     const timer = window.setTimeout(() => {
-      void mirrorNotesToLocalDisk(notes);
+      void mirrorNotesToLocalDisk(notes, userId);
     }, 1500);
 
     return () => window.clearTimeout(timer);
-  }, [notes]);
+  }, [notes, userId]);
 
   const pending = useLiveQuery(async () => {
     if (!repository) {
@@ -156,14 +156,16 @@ export function useNotesWorkspace(
     return (await repository.listOutbox(userId)).length;
   }, [repository, userId], 0);
 
+  const customFoldersKey = userId ? `custom-folders:${userId}` : "custom-folders";
+
   /** User-created groups that exist even before any note is filed into them. */
   const customFolders = useLiveQuery(async () => {
     if (!repository) {
       return [] as string[];
     }
 
-    return (await repository.getMetadata<string[]>("custom-folders")) ?? [];
-  }, [repository], [] as string[]);
+    return (await repository.getMetadata<string[]>(customFoldersKey)) ?? [];
+  }, [repository, customFoldersKey], [] as string[]);
 
   useEffect(() => {
     if (!repository) {
@@ -267,18 +269,20 @@ async function saveNote(note: Note): Promise<Note> {
     if (!trimmed) throw new Error("Group name cannot be empty");
 
     return withRepository(async (activeRepository) => {
-      const current = (await activeRepository.getMetadata<string[]>("custom-folders")) ?? [];
+      const current = (await activeRepository.getMetadata<string[]>(customFoldersKey)) ?? [];
       if (current.includes(trimmed)) return current;
       const next = [...current, trimmed].sort((left, right) => left.localeCompare(right));
-      await activeRepository.setMetadata("custom-folders", next);
+      await activeRepository.setMetadata(customFoldersKey, next);
       return next;
     });
   }
 
   async function setShareGroup(noteId: string, group: string | null): Promise<Note> {
-    return withRepository((activeRepository) =>
+    const saved = await withRepository((activeRepository) =>
       activeRepository.setLocalShareGroup(noteId, group),
     );
+    applyLocalPatch(saved);
+    return saved;
   }
 
 async function deleteForever(noteId: string): Promise<void> {

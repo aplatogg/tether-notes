@@ -148,16 +148,26 @@ async function writeToDirectoryHandle(
   await writable.close();
 }
 
-export async function mirrorNotesToLocalDisk(notes: Note[]): Promise<void> {
+export async function mirrorNotesToLocalDisk(
+  notes: Note[],
+  userId?: string | null,
+): Promise<void> {
   if (typeof window === "undefined" || notes.length === 0) return;
   // Strictly run local disk auto-backup on Windows PC only (never on iOS / Android).
   if (!isTauriDesktop() && !isWindowsPc()) return;
 
-  const ownNotes = notes.filter((n) => !n.shared);
+  const ownNotes = notes.filter(
+    (n) => !n.shared && (!userId || !n.userId || n.userId === userId),
+  );
   if (ownNotes.length === 0) return;
 
   const payload = exportNotesJson(ownNotes);
-  const dateStamp = new Date().toISOString().slice(0, 10);
+  const now = new Date();
+  const dateStamp = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}-${String(now.getDate()).padStart(2, "0")}`;
+  const accountScope = userId
+    ? userId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12)
+    : "";
+  const fileSuffix = accountScope ? `-${accountScope}` : "";
 
   // 1) Windows Desktop App (Tauri): automatic silent mirror to C:\Users\<User>\AppData\Local\com.tethernotes.app\backups\
   const w = window as WindowWithMirrorApis;
@@ -166,6 +176,7 @@ export async function mirrorNotesToLocalDisk(notes: Note[]): Promise<void> {
       await w.__TAURI_INTERNALS__.invoke("save_local_backup", {
         payload,
         dateStamp,
+        accountScope: accountScope || null,
       });
     } catch {
       // Ignore background desktop write failure
@@ -180,8 +191,8 @@ export async function mirrorNotesToLocalDisk(notes: Note[]): Promise<void> {
       const perm = await dir.queryPermission({ mode: "readwrite" });
       if (perm !== "granted") return;
     }
-    await writeToDirectoryHandle(dir, "tether-notes-live.json", payload);
-    await writeToDirectoryHandle(dir, `tether-notes-${dateStamp}.json`, payload);
+    await writeToDirectoryHandle(dir, `tether-notes-live${fileSuffix}.json`, payload);
+    await writeToDirectoryHandle(dir, `tether-notes-${dateStamp}${fileSuffix}.json`, payload);
   } catch {
     // Ignore background browser File System write failure
   }

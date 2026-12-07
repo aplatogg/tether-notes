@@ -66,6 +66,7 @@ interface NoteEditorProps {
   folders: string[];
   workspaces: Workspace[];
   onChange: (changes: Partial<Note>) => void;
+  onCommitNoteBody?: (noteId: string, body: string) => void;
   onSave: () => void;
   onDuplicate?: (decryptedBody?: string) => void;
   onTogglePin: () => void;
@@ -99,6 +100,7 @@ export function NoteEditor({
   folders,
   workspaces,
   onChange,
+  onCommitNoteBody,
   onSave,
   onDuplicate,
   onTogglePin,
@@ -118,6 +120,7 @@ export function NoteEditor({
   const [pinMode, setPinMode] = useState<"set" | "unlock" | "remove" | null>(null);
   const [pin, setPin] = useState("");
   const [pinError, setPinError] = useState<string | null>(null);
+  const [pinBusy, setPinBusy] = useState(false);
   const [share, setShare] = useState<{ url: string; copied: boolean } | null>(null);
   const [shareBusy, setShareBusy] = useState(false);
   const [shareError, setShareError] = useState<string | null>(null);
@@ -129,6 +132,8 @@ export function NoteEditor({
   const [exportOpen, setExportOpen] = useState(false);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const encryptSeqRef = useRef(0);
+  const latestSeqByNoteRef = useRef<Record<string, number>>({});
+  const pendingEncryptRef = useRef<{ noteId: string; promise: Promise<void> } | null>(null);
   const unlockedKeysRef = useRef<Record<string, { lockHash: string; key: CryptoKey }>>({});
   const lastEncryptedBodyRef = useRef<Record<string, string>>({});
   const activeNoteIdRef = useRef<string | null>(note?.id ?? null);
@@ -142,6 +147,24 @@ export function NoteEditor({
     document.addEventListener("mousedown", close);
     return () => document.removeEventListener("mousedown", close);
   }, [exportOpen]);
+
+  useEffect(() => {
+    if (!pinMode && !grantsOpen) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      if (pinMode && !pinBusy) {
+        setPinMode(null);
+        setPin("");
+        setPinError(null);
+      } else if (grantsOpen) {
+        setGrantsOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [pinMode, pinBusy, grantsOpen]);
 
   useEffect(() => {
     activeNoteIdRef.current = note?.id ?? null;
@@ -159,6 +182,10 @@ export function NoteEditor({
 
   const locked = Boolean(note?.lockHash) && !(note ? unlocked[note.id] : false);
   const readOnly = note?.shared === true;
+  const isTrashed = Boolean(note?.deletedAt);
+  const isForeignWorkspaceNote = Boolean(
+    note?.workspaceId && currentUserId && note.userId !== currentUserId,
+  );
   const activePin = note ? unlockedPins[note.id] : undefined;
   const displayBody =
     note && note.lockHash && isEncryptedBody(note.body)
@@ -238,7 +265,8 @@ export function NoteEditor({
     } else if (format === "txt") {
       downloadText(`${slug}.txt`, noteToTxt(unlockedView), "text/plain");
     } else if (format === "json") {
-      downloadText(`${slug}.json`, exportNotesJson([unlockedView]), "application/json");
+      const jsonNote = note.lockHash ? note : unlockedView;
+      downloadText(`${slug}.json`, exportNotesJson([jsonNote]), "application/json");
     } else if (format === "pdf") {
       window.print();
     }
@@ -254,18 +282,37 @@ export function NoteEditor({
       setDecryptedBodies((current) => ({ ...current, [targetNoteId]: html }));
       encryptSeqRef.current += 1;
       const seq = encryptSeqRef.current;
+      latestSeqByNoteRef.current[targetNoteId] = seq;
       const encryptPromise = cachedKey
         ? encryptBodyWithKey(html, cachedKey)
         : encryptLockedBody(html, activePin, lockHash);
-      void encryptPromise.then((ciphertext) => {
-        if (seq === encryptSeqRef.current && activeNoteIdRef.current === targetNoteId) {
-          lastEncryptedBodyRef.current[targetNoteId] = ciphertext;
+      const tracked = encryptPromise.then((ciphertext) => {
+        if (latestSeqByNoteRef.current[targetNoteId] !== seq) return;
+        lastEncryptedBodyRef.current[targetNoteId] = ciphertext;
+        if (activeNoteIdRef.current === targetNoteId) {
           onChange({ body: ciphertext });
+        } else {
+          onCommitNoteBody?.(targetNoteId, ciphertext);
+        }
+      });
+      pendingEncryptRef.current = { noteId: targetNoteId, promise: tracked };
+      void tracked.finally(() => {
+        if (pendingEncryptRef.current?.promise === tracked) {
+          pendingEncryptRef.current = null;
         }
       });
       return;
     }
     onChange({ body: html });
+  }
+
+  function handleSaveAction() {
+    const pending = pendingEncryptRef.current;
+    if (note && pending && pending.noteId === note.id) {
+      void pending.promise.then(() => onSave());
+      return;
+    }
+    onSave();
   }
 
   async function openPinModal(next: "set" | "unlock" | "remove") {
@@ -275,85 +322,102 @@ export function NoteEditor({
   }
 
   async function submitPin() {
-    if (!note || !pinMode) return;
+    if (!note || !pinMode || pinBusy) return;
+    const targetNoteId = note.id;
+    const targetNoteBody = note.body;
+    const targetLockHash = note.lockHash;
+    const targetDisplayBody = displayBody;
+    const mode = pinMode;
+    const enteredPin = pin;
 
-    const minPinLength = pinMode === "set" ? 8 : 4;
-    if (pin.trim().length < minPinLength) {
+    const minPinLength = mode === "set" ? 8 : 4;
+    if (enteredPin.trim().length < minPinLength) {
       setPinError(`Use at least ${minPinLength} characters.`);
       return;
     }
 
-    if (pinMode === "set") {
-      const secret = await createLockSecret(pin);
-      const aesKey = await deriveLockedBodyKey(pin, secret);
-      const encrypted = await encryptBodyWithKey(displayBody, aesKey);
-      unlockedKeysRef.current[note.id] = { lockHash: secret, key: aesKey };
-      lastEncryptedBodyRef.current[note.id] = encrypted;
-      setDecryptedBodies((current) => ({ ...current, [note.id]: displayBody }));
-      setUnlockedPins((current) => ({ ...current, [note.id]: pin }));
-      setUnlocked((current) => ({ ...current, [note.id]: true }));
-      onChange({ lockHash: secret, body: encrypted, workspaceId: null });
-    } else {
-      let aesKey: CryptoKey | null = null;
-      let plaintext: string | null = null;
-      if (note.lockHash && isEncryptedBody(note.body)) {
-        try {
-          aesKey = await deriveLockedBodyKey(pin, note.lockHash);
-          plaintext = await decryptBodyWithKey(note.body, aesKey);
-        } catch {
-          plaintext = null;
-        }
-      } else if (note.lockHash) {
-        plaintext = await decryptLockedBody(note.body, pin, note.lockHash);
-      }
-      if (plaintext === null) {
-        setPinError("Wrong PIN. Try again.");
-        return;
-      }
-      if (pinMode === "unlock") {
-        if (!aesKey && note.lockHash) {
-          aesKey = await deriveLockedBodyKey(pin, note.lockHash);
-        }
-        if (aesKey && note.lockHash) {
-          unlockedKeysRef.current[note.id] = { lockHash: note.lockHash, key: aesKey };
-        }
-        setDecryptedBodies((current) => ({ ...current, [note.id]: plaintext }));
-        setUnlockedPins((current) => ({ ...current, [note.id]: pin }));
-        setUnlocked((current) => ({ ...current, [note.id]: true }));
-        // Transparently upgrade legacy unencrypted locked notes to AES-256-GCM.
-        if (note.lockHash && !isEncryptedBody(note.body) && !readOnly) {
-          const encrypted = aesKey
-            ? await encryptBodyWithKey(plaintext, aesKey)
-            : await encryptLockedBody(plaintext, pin, note.lockHash);
-          lastEncryptedBodyRef.current[note.id] = encrypted;
-          onChange({ body: encrypted });
-        } else if (isEncryptedBody(note.body)) {
-          lastEncryptedBodyRef.current[note.id] = note.body;
-        }
+    setPinBusy(true);
+    try {
+      if (mode === "set") {
+        const secret = await createLockSecret(enteredPin);
+        const aesKey = await deriveLockedBodyKey(enteredPin, secret);
+        const encrypted = await encryptBodyWithKey(targetDisplayBody, aesKey);
+        if (activeNoteIdRef.current !== targetNoteId) return;
+        unlockedKeysRef.current[targetNoteId] = { lockHash: secret, key: aesKey };
+        lastEncryptedBodyRef.current[targetNoteId] = encrypted;
+        setDecryptedBodies((current) => ({ ...current, [targetNoteId]: targetDisplayBody }));
+        setUnlockedPins((current) => ({ ...current, [targetNoteId]: enteredPin }));
+        setUnlocked((current) => ({ ...current, [targetNoteId]: true }));
+        onChange({ lockHash: secret, body: encrypted, workspaceId: null });
       } else {
-        delete unlockedKeysRef.current[note.id];
-        delete lastEncryptedBodyRef.current[note.id];
-        setDecryptedBodies((current) => {
-          const copy = { ...current };
-          delete copy[note.id];
-          return copy;
-        });
-        setUnlockedPins((current) => {
-          const copy = { ...current };
-          delete copy[note.id];
-          return copy;
-        });
-        setUnlocked((current) => {
-          const copy = { ...current };
-          delete copy[note.id];
-          return copy;
-        });
-        onChange({ lockHash: null, body: plaintext });
+        let aesKey: CryptoKey | null = null;
+        let plaintext: string | null = null;
+        if (targetLockHash && isEncryptedBody(targetNoteBody)) {
+          try {
+            aesKey = await deriveLockedBodyKey(enteredPin, targetLockHash);
+            plaintext = await decryptBodyWithKey(targetNoteBody, aesKey);
+          } catch {
+            plaintext = null;
+          }
+        } else if (targetLockHash) {
+          plaintext = await decryptLockedBody(targetNoteBody, enteredPin, targetLockHash);
+        }
+        if (activeNoteIdRef.current !== targetNoteId) return;
+        if (plaintext === null) {
+          setPinError("Wrong PIN. Try again.");
+          return;
+        }
+        if (mode === "unlock") {
+          if (!aesKey && targetLockHash) {
+            aesKey = await deriveLockedBodyKey(enteredPin, targetLockHash);
+          }
+          if (activeNoteIdRef.current !== targetNoteId) return;
+          if (aesKey && targetLockHash) {
+            unlockedKeysRef.current[targetNoteId] = { lockHash: targetLockHash, key: aesKey };
+          }
+          setDecryptedBodies((current) => ({ ...current, [targetNoteId]: plaintext }));
+          setUnlockedPins((current) => ({ ...current, [targetNoteId]: enteredPin }));
+          setUnlocked((current) => ({ ...current, [targetNoteId]: true }));
+          // Transparently upgrade legacy unencrypted locked notes to AES-256-GCM.
+          if (targetLockHash && !isEncryptedBody(targetNoteBody) && !readOnly) {
+            const encrypted = aesKey
+              ? await encryptBodyWithKey(plaintext, aesKey)
+              : await encryptLockedBody(plaintext, enteredPin, targetLockHash);
+            if (activeNoteIdRef.current !== targetNoteId) return;
+            lastEncryptedBodyRef.current[targetNoteId] = encrypted;
+            onChange({ body: encrypted });
+          } else if (isEncryptedBody(targetNoteBody)) {
+            lastEncryptedBodyRef.current[targetNoteId] = targetNoteBody;
+          }
+        } else {
+          delete unlockedKeysRef.current[targetNoteId];
+          delete lastEncryptedBodyRef.current[targetNoteId];
+          setDecryptedBodies((current) => {
+            const copy = { ...current };
+            delete copy[targetNoteId];
+            return copy;
+          });
+          setUnlockedPins((current) => {
+            const copy = { ...current };
+            delete copy[targetNoteId];
+            return copy;
+          });
+          setUnlocked((current) => {
+            const copy = { ...current };
+            delete copy[targetNoteId];
+            return copy;
+          });
+          onChange({ lockHash: null, body: plaintext });
+        }
       }
-    }
 
-    setPinMode(null);
-    setPin("");
+      if (activeNoteIdRef.current === targetNoteId) {
+        setPinMode(null);
+        setPin("");
+      }
+    } finally {
+      setPinBusy(false);
+    }
   }
 
   async function copyShareLink() {
@@ -521,14 +585,14 @@ export function NoteEditor({
                       <CopyPlus aria-hidden="true" />
                     </button>
                   ) : null}
-                  <ReminderControl note={note} readOnly={readOnly} onChange={onChange} />
+                  <ReminderControl note={note} readOnly={readOnly || isTrashed} onChange={onChange} />
                   <button
                     className="icon-button"
                     type="button"
                     onClick={() => void copyShareLink()}
                     aria-label="Copy share link"
                     title="Copy share link"
-                    disabled={shareBusy || locked}
+                    disabled={shareBusy || locked || isTrashed}
                   >
                     {shareBusy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Link2 aria-hidden="true" />}
                   </button>
@@ -537,8 +601,8 @@ export function NoteEditor({
                     type="button"
                     onClick={() => void openGrantsDialog()}
                     aria-label="Share with user"
-                    title="Share with a user by email (read-only for them)"
-                    disabled={locked}
+                    title={note.lockHash ? "Locked notes cannot be shared by email" : "Share with a user by email (read-only for them)"}
+                    disabled={locked || Boolean(note.lockHash) || isTrashed}
                   >
                     <UserPlus aria-hidden="true" />
                   </button>
@@ -547,18 +611,19 @@ export function NoteEditor({
                     type="button"
                     onClick={() => void openPinModal(note.lockHash ? "remove" : "set")}
                     aria-label={note.lockHash ? "Remove note lock" : "Lock note"}
-                    title={note.lockHash ? "Remove lock" : "Lock note"}
+                    title={isForeignWorkspaceNote ? "Only the note owner can lock or unlock this workspace note" : note.lockHash ? "Remove lock" : "Lock note"}
                     aria-pressed={Boolean(note.lockHash)}
+                    disabled={isForeignWorkspaceNote || isTrashed}
                   >
                     {note.lockHash ? <Lock aria-hidden="true" /> : <LockOpen aria-hidden="true" />}
                   </button>
-                  <button className="icon-button" type="button" onClick={onSave} aria-label="Save note" title="Save (Ctrl or Cmd + S)">
+                  <button className="icon-button" type="button" onClick={handleSaveAction} aria-label="Save note" title="Save (Ctrl or Cmd + S)" disabled={isTrashed}>
                     <Save aria-hidden="true" />
                   </button>
-                  <button className="icon-button" type="button" onClick={onTogglePin} aria-label={note.isPinned ? "Unpin note" : "Pin note"} title={note.isPinned ? "Unpin" : "Pin"}>
+                  <button className="icon-button" type="button" onClick={onTogglePin} aria-label={note.isPinned ? "Unpin note" : "Pin note"} title={note.isPinned ? "Unpin" : "Pin"} disabled={isTrashed}>
                     {note.isPinned ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
                   </button>
-                  <button className="icon-button" type="button" onClick={onToggleArchive} aria-label={note.isArchived ? "Restore note" : "Archive note"} title={note.isArchived ? "Restore" : "Archive"}>
+                  <button className="icon-button" type="button" onClick={onToggleArchive} aria-label={note.isArchived ? "Restore note" : "Archive note"} title={note.isArchived ? "Restore" : "Archive"} disabled={isTrashed}>
                     {note.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
                   </button>
                   <button className="icon-button danger-button" type="button" onClick={onDelete} aria-label="Delete note" title="Delete">
@@ -666,7 +731,7 @@ export function NoteEditor({
                   <WorkspaceSelect
                     note={note}
                     workspaces={workspaces}
-                    readOnly={readOnly || note.deletedAt !== null}
+                    readOnly={readOnly || isTrashed || isForeignWorkspaceNote}
                     onChange={onChange}
                   />
                   <FolderInput
@@ -676,6 +741,7 @@ export function NoteEditor({
                     onChange={onChange}
                   />
                   <TagChipsBar
+                    key={note.id}
                     note={note}
                     readOnly={readOnly || note.deletedAt !== null}
                     onChange={onChange}
@@ -706,7 +772,7 @@ export function NoteEditor({
                   currentNoteId={note.id}
                   onOpenNoteById={onOpenNoteById}
                   onChange={handleBodyEdit}
-                  onSaveShortcut={onSave}
+                  onSaveShortcut={handleSaveAction}
                 />
               </div>
             </>
@@ -792,8 +858,8 @@ export function NoteEditor({
                 />
                 {pinError ? <p className="form-error" role="alert">{pinError}</p> : null}
                 <div className="pin-actions">
-                  <button className="secondary-button" type="button" onClick={() => setPinMode(null)}>Cancel</button>
-                  <button className="primary-button" type="submit">Confirm</button>
+                  <button className="secondary-button" type="button" disabled={pinBusy} onClick={() => setPinMode(null)}>Cancel</button>
+                  <button className="primary-button" type="submit" disabled={pinBusy}>{pinBusy ? "Working…" : "Confirm"}</button>
                 </div>
               </form>
             </div>

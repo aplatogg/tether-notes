@@ -15,6 +15,11 @@ function SharedNoteView() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    queueMicrotask(() => {
+      setError(null);
+      setNote(undefined);
+    });
+
     if (!token) {
       queueMicrotask(() => {
         setError("This share link is missing its token.");

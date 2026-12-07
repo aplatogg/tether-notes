@@ -239,6 +239,22 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
     softDelete: write,
 
     async purge(noteId) {
+      const attachmentsTable = client.from("note_attachments") as unknown as {
+        select?: (columns: string) => {
+          eq: (column: string, value: string) => Promise<{ data: Array<{ path?: unknown }> | null }>;
+        };
+      };
+      if (typeof attachmentsTable?.select === "function" && client.storage) {
+        const { data: attachments } = await attachmentsTable
+          .select("path")
+          .eq("note_id", noteId);
+        const paths = (attachments ?? [])
+          .map((row) => (typeof row.path === "string" ? row.path : ""))
+          .filter((path) => path.length > 0);
+        if (paths.length > 0) {
+          await client.storage.from("attachments").remove(paths);
+        }
+      }
       // RLS silently deletes 0 rows when the caller is not the owner (workspace
       // members may only trash). Ask for the deleted rows back so a no-op is
       // reported instead of pretending the purge succeeded.
@@ -253,7 +269,7 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
       }
     },
 
-    subscribe(userId, onRemoteNote, onError, onRemoteDelete) {
+    subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
       // No user_id filter: RLS already limits rows to ours plus shared ones.
       const channel = client
         .channel(`notes:${userId}:${globalThis.crypto.randomUUID()}`)
@@ -305,6 +321,10 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
           "postgres_changes",
           { event: "*", schema: "public", table: "workspace_members" },
           () => {
+            if (onWorkspaceChange) {
+              void onWorkspaceChange();
+              return;
+            }
             void pullNotes(client, userId)
               .then((notes) => notes.forEach((note) => void onRemoteNote(note)))
               .catch(onError);

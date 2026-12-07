@@ -1,5 +1,5 @@
-const STATIC_CACHE = "tether-static-v5";
-const APP_SHELL = ["/", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
+const STATIC_CACHE = "tether-static-v6";
+const APP_SHELL = ["/", "/mini", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
   event.waitUntil(
@@ -46,7 +46,15 @@ async function networkFirstNavigation(request) {
     if (response.ok && !hasQuery) await cache.put(request, response.clone());
     return response;
   } catch {
-    return (await cache.match(request)) || (await cache.match("/offline"));
+    return (
+      (await cache.match(request, { ignoreSearch: true })) ||
+      (await cache.match("/")) ||
+      (await cache.match("/offline")) ||
+      new Response("Offline", {
+        status: 503,
+        headers: { "Content-Type": "text/plain; charset=utf-8" },
+      })
+    );
   }
 }
 
@@ -75,7 +83,8 @@ self.addEventListener("fetch", (event) => {
 
   if (
     url.pathname.startsWith("/_next/static/") ||
-    ["style", "script", "font", "image"].includes(request.destination)
+    url.pathname === "/manifest.webmanifest" ||
+    ["style", "script", "font", "image", "manifest"].includes(request.destination)
   ) {
     event.respondWith(cacheFirstAsset(request));
   }

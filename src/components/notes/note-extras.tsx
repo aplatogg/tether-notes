@@ -76,10 +76,17 @@ export function ReminderControl({
           <input
             id="reminder-at"
             type="datetime-local"
-            defaultValue={value}
+            value={value}
             onChange={(event) => {
-              const next = event.target.value ? new Date(event.target.value).toISOString() : null;
-              onChange({ reminderAt: next });
+              const raw = event.target.value;
+              if (!raw) {
+                onChange({ reminderAt: null });
+                return;
+              }
+              const parsed = new Date(raw);
+              if (!Number.isNaN(parsed.getTime())) {
+                onChange({ reminderAt: parsed.toISOString() });
+              }
             }}
           />
           {note.reminderAt ? (

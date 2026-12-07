@@ -40,10 +40,11 @@ export function CalendarView({
   selectedDay: string | null;
   onSelectDay: (day: string | null) => void;
 }) {
-  const today = new Date().toISOString().slice(0, 10);
+  const nowLocal = new Date();
+  const today = `${nowLocal.getFullYear()}-${String(nowLocal.getMonth() + 1).padStart(2, "0")}-${String(nowLocal.getDate()).padStart(2, "0")}`;
   const [view, setView] = useState(() => {
     const now = new Date();
-    return { year: now.getUTCFullYear(), month: now.getUTCMonth() };
+    return { year: now.getFullYear(), month: now.getMonth() };
   });
 
   const daysWithNotes = useMemo(() => {

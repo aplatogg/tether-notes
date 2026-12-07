@@ -626,4 +626,22 @@ describe("NotesRepository", () => {
     const listed = await repository.list("user-1");
     expect(listed.map((note) => note.id).sort()).toEqual(["plain-own", "ws-own"]);
   });
+
+  test("isolates workspace notes and outbox mutations across accounts on shared devices", async () => {
+    const wsId = "90b40e54-7493-484e-b43c-bc61395c74de";
+    await repository.localUpsert(
+      makeNote({ id: "ws-user1", userId: "user-1", workspaceId: wsId }),
+    );
+    await repository.localUpsert(
+      makeNote({ id: "ws-user2-collab", userId: "user-1", sharedFor: "user-2", workspaceId: wsId }),
+    );
+
+    expect((await repository.list("user-2")).map((n) => n.id)).toEqual(["ws-user2-collab"]);
+    expect((await repository.listOutbox("user-2")).map((m) => m.noteId)).toEqual(["ws-user2-collab"]);
+    expect((await repository.listOutbox("user-1")).map((m) => m.noteId)).toEqual(["ws-user1"]);
+
+    await repository.clearUserData("user-2");
+    expect(await repository.get("ws-user1")).toBeDefined();
+    expect(await repository.get("ws-user2-collab")).toBeUndefined();
+  });
 });

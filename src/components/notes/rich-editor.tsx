@@ -68,7 +68,7 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from "lucide-react";
-import { countWords, markdownToHtml } from "@/lib/notes/rich";
+import { countWords, isSafeAudioSrc, isSafePdfHref, markdownToHtml } from "@/lib/notes/rich";
 import { copyTextToClipboard } from "@/lib/notes/clipboard";
 import { SketchModal } from "@/components/notes/sketch-modal";
 import { VoiceRecorderModal, type VoiceNotePayload } from "@/components/notes/voice-recorder-modal";
@@ -129,8 +129,9 @@ const VoiceNoteBlock = Node.create({
         getAttrs: (el) => {
           const element = el as HTMLElement;
           const audio = element.querySelector("audio");
+          const rawSrc = audio?.getAttribute("src") ?? "";
           return {
-            src: audio?.getAttribute("src") ?? "",
+            src: isSafeAudioSrc(rawSrc) ? rawSrc : "",
             duration: element.getAttribute("data-duration") ?? "00:00",
             transcript: element.getAttribute("data-transcript") ?? "",
           };
@@ -139,12 +140,13 @@ const VoiceNoteBlock = Node.create({
     ];
   },
   renderHTML({ HTMLAttributes }) {
-    const src = String(HTMLAttributes.src ?? "");
+    const rawSrc = String(HTMLAttributes.src ?? "");
+    const src = isSafeAudioSrc(rawSrc) ? rawSrc : "";
     const duration = String(HTMLAttributes.duration ?? "00:00");
     const transcript = String(HTMLAttributes.transcript ?? "");
     const children: unknown[] = [
       ["div", { class: "voice-note-card-head" }, ["span", {}, `Voice Note (${duration})`]],
-      ["audio", { controls: "", src }],
+      src ? ["audio", { controls: "", src }] : ["audio", { controls: "" }],
     ];
     if (transcript) {
       children.push(["p", { class: "voice-note-transcript" }, transcript]);
@@ -181,8 +183,9 @@ const PdfCardBlock = Node.create({
         getAttrs: (el) => {
           const element = el as HTMLElement;
           const link = element.querySelector("a");
+          const rawSrc = link?.getAttribute("href") ?? "";
           return {
-            src: link?.getAttribute("href") ?? "",
+            src: isSafePdfHref(rawSrc) ? rawSrc : "",
             name: element.getAttribute("data-pdf-name") ?? "document.pdf",
             size: element.getAttribute("data-pdf-size") ?? "",
           };
@@ -191,9 +194,16 @@ const PdfCardBlock = Node.create({
     ];
   },
   renderHTML({ HTMLAttributes }) {
-    const src = String(HTMLAttributes.src ?? "");
+    const rawSrc = String(HTMLAttributes.src ?? "");
+    const src = isSafePdfHref(rawSrc) ? rawSrc : "";
     const name = String(HTMLAttributes.name ?? "document.pdf");
     const size = String(HTMLAttributes.size ?? "");
+    const linkAttrs: Record<string, string> = {
+      download: name,
+      "data-pdf-download": "true",
+      rel: "noopener noreferrer",
+    };
+    if (src) linkAttrs.href = src;
     return [
       "div",
       mergeAttributes({
@@ -203,17 +213,7 @@ const PdfCardBlock = Node.create({
         class: "pdf-inline-card",
       }),
       ["span", { class: "pdf-inline-title" }, `PDF: ${name}${size ? ` (${size})` : ""}`],
-      [
-        "a",
-        {
-          href: src,
-          download: name,
-          "data-pdf-download": "true",
-          target: "_blank",
-          rel: "noopener noreferrer",
-        },
-        "Open / Download",
-      ],
+      ["a", linkAttrs, "Open / Download"],
     ];
   },
 });
@@ -1022,6 +1022,8 @@ export function RichEditor({
     onBlur: () => {
       window.setTimeout(() => {
         setSlashMatch(null);
+        setNoteLinkMatch(null);
+        setNoteLinkOpenManual(false);
         setBubblePos(null);
       }, 120);
     },
@@ -1123,7 +1125,7 @@ export function RichEditor({
       }
 
       const activeNotePicker = (noteLinkMatch || noteLinkOpenManual) && noteLinkCandidates.length > 0;
-      if (activeNotePicker && editor.isFocused) {
+      if (activeNotePicker) {
         if (event.key === "ArrowDown") {
           event.preventDefault();
           event.stopPropagation();
@@ -1185,6 +1187,11 @@ export function RichEditor({
     return () => window.removeEventListener("keydown", handler, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkOpenManual, noteLinkCandidates, noteLinkIndex]);
+
+  useEffect(() => {
+    if (!editor) return;
+    editor.setEditable(!readOnly);
+  }, [editor, readOnly]);
 
   // Remote updates (Realtime from another device) refresh the document only while
   // this editor is unfocused, so typing never loses the caret.

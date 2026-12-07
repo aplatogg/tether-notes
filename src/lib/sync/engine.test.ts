@@ -510,6 +510,45 @@ describe("SyncEngine", () => {
 
     await engine.stop();
   });
+
+  test("does not leak polling or realtime channels when stop() races with initial start()", async () => {
+    let resolvePull!: (notes: Note[]) => void;
+    const pull = vi.fn(
+      () =>
+        new Promise<Note[]>((resolve) => {
+          resolvePull = resolve;
+        }),
+    );
+    const subscribe = vi.fn(() => () => undefined);
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull, subscribe }),
+      USER_ID,
+      { pollIntervalMs: 25, sleep: async () => undefined },
+    );
+
+    const startPromise = engine.start();
+    await vi.waitFor(() => expect(pull).toHaveBeenCalledTimes(1));
+    await engine.stop();
+    resolvePull([]);
+    await startPromise;
+
+    expect(subscribe).not.toHaveBeenCalled();
+  });
+
+  test("updates lastPull with pushed notes so new/edited notes do not revert after push", async () => {
+    const created = await repository.localUpsert(makeNote({ id: "just-created", syncStatus: "local" }));
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({ pull: async () => [] }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    await engine.sync();
+    const lastPull = engine.getLastPull();
+    expect(lastPull?.some((note) => note.id === created.id)).toBe(true);
+  });
 });
 
 function flush(): Promise<void> {
