@@ -76,7 +76,7 @@ export function saveFiredReminders(fired: ReadonlySet<string>): void {
 
 export async function notifyDue(note: Note): Promise<void> {
   if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  const title = note.title.trim() || "Reminder";
+  const title = note.lockHash ? "Locked note reminder" : (note.title.trim() || "Reminder");
   new Notification(`⏰ ${title}`, {
     body: "Reminder from Tether Notes",
     tag: `reminder-${note.id}`,

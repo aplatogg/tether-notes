@@ -202,6 +202,8 @@ export function useNotesWorkspace(
       window.removeEventListener("offline", handleConnectionChange);
       window.removeEventListener("focus", handleFocus);
       engineRef.current = null;
+      setServerNotes(null);
+      setSyncState(INITIAL_SYNC_STATE);
       void engine.stop();
     };
   }, [adapter, repository, userId]);
