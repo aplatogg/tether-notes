@@ -468,7 +468,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     try {
       await acceptWorkspaceInvite(client, invite.workspaceId);
       await refreshWorkspaces();
-      setSelectedWorkspace(invite.workspaceId);
+      handleWorkspaceSelect(invite.workspaceId);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     }
@@ -880,7 +880,7 @@ async function handleDeleteForever() {
       setWorkspaces(list);
       setCreatingWorkspace(false);
       setNewWorkspaceName("");
-      setSelectedWorkspace(id);
+      handleWorkspaceSelect(id);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     }

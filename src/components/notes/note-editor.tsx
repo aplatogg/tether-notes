@@ -446,7 +446,12 @@ export function NoteEditor({
 
     try {
       const token = await createShareLink(client, note.id, note.userId);
-      const url = `${window.location.origin}/s?t=${token}`;
+      const origin =
+        /^https?:\/\/tauri\.localhost$/i.test(window.location.origin) ||
+        /^tauri:/i.test(window.location.origin)
+          ? (process.env.NEXT_PUBLIC_APP_URL || "https://tethernotes.me")
+          : window.location.origin;
+      const url = `${origin}/s?t=${token}`;
       const copied = await copyTextToClipboard(url);
 
       setShare({ url, copied });
@@ -598,8 +603,8 @@ export function NoteEditor({
                     type="button"
                     onClick={() => void copyShareLink()}
                     aria-label="Copy share link"
-                    title="Copy share link"
-                    disabled={shareBusy || locked || isTrashed}
+                    title={isForeignWorkspaceNote ? "Only the note owner can create a share link" : "Copy share link"}
+                    disabled={shareBusy || locked || isTrashed || isForeignWorkspaceNote}
                   >
                     {shareBusy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Link2 aria-hidden="true" />}
                   </button>
@@ -608,8 +613,14 @@ export function NoteEditor({
                     type="button"
                     onClick={() => void openGrantsDialog()}
                     aria-label="Share with user"
-                    title={note.lockHash ? "Locked notes cannot be shared by email" : "Share with a user by email (read-only for them)"}
-                    disabled={locked || Boolean(note.lockHash) || isTrashed}
+                    title={
+                      isForeignWorkspaceNote
+                        ? "Only the note owner can share this workspace note"
+                        : note.lockHash
+                          ? "Locked notes cannot be shared by email"
+                          : "Share with a user by email (read-only for them)"
+                    }
+                    disabled={locked || Boolean(note.lockHash) || isTrashed || isForeignWorkspaceNote}
                   >
                     <UserPlus aria-hidden="true" />
                   </button>
@@ -655,7 +666,9 @@ export function NoteEditor({
               {readOnly ? null : (
                 <>
                   <button type="button" onClick={onRestore}>Restore</button>
-                  <button type="button" className="danger-link" onClick={onDeleteForever}>Delete forever</button>
+                  {isForeignWorkspaceNote ? null : (
+                    <button type="button" className="danger-link" onClick={onDeleteForever}>Delete forever</button>
+                  )}
                 </>
               )}
             </div>

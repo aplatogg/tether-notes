@@ -562,12 +562,16 @@ export function AttachmentsPanel({
                 {url ? (
                   <a href={url} download={attachment.name} className="mini-action">Open</a>
                 ) : null}
-                {!readOnly ? (
+                {!readOnly &&
+                (!attachment.userId ||
+                  currentUserId === attachment.userId ||
+                  currentUserId === note.userId) ? (
                   <button
                     type="button"
                     className="danger-link"
                     disabled={busy}
                     onClick={() => void handleRemove(attachment)}
+                    aria-label={`Delete ${attachment.name}`}
                   >
                     <Trash2 aria-hidden="true" />
                   </button>

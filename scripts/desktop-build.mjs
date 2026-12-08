@@ -68,7 +68,7 @@ if (existsSync(tauriConfPath) && scriptHashes.size > 0) {
     "img-src 'self' data: blob: https://*.supabase.co",
     "media-src 'self' data: blob: https://*.supabase.co",
     "font-src 'self' data:",
-    "connect-src 'self' ipc: http://ipc.localhost https: wss://*.supabase.co",
+    "connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "object-src 'none'",

@@ -4,6 +4,7 @@ import { z } from "zod";
 export interface NoteAttachment {
   id: string;
   noteId: string;
+  userId?: string;
   path: string;
   name: string;
   mime: string;
@@ -14,6 +15,7 @@ export interface NoteAttachment {
 const attachmentRowSchema = z.object({
   id: z.uuid(),
   note_id: z.uuid(),
+  user_id: z.string().optional(),
   path: z.string(),
   name: z.string(),
   mime: z.string(),
@@ -31,6 +33,7 @@ function toAttachment(row: unknown): NoteAttachment {
   return {
     id: parsed.id,
     noteId: parsed.note_id,
+    userId: parsed.user_id,
     path: parsed.path,
     name: parsed.name,
     mime: parsed.mime,
@@ -45,7 +48,7 @@ export async function listAttachments(
 ): Promise<NoteAttachment[]> {
   const { data, error } = await client
     .from("note_attachments")
-    .select("id,note_id,path,name,mime,size_bytes,created_at")
+    .select("id,note_id,user_id,path,name,mime,size_bytes,created_at")
     .eq("note_id", noteId)
     .order("created_at", { ascending: true });
 
@@ -136,7 +139,7 @@ export async function uploadAttachment(
       mime: contentType,
       size_bytes: file.size,
     })
-    .select("id,note_id,path,name,mime,size_bytes,created_at")
+    .select("id,note_id,user_id,path,name,mime,size_bytes,created_at")
     .single();
 
   if (error) {
@@ -160,8 +163,15 @@ export async function removeAttachment(
   if (storageError && !/not found/i.test(storageError.message)) {
     throw new Error(storageError.message);
   }
-  const { error } = await client.from("note_attachments").delete().eq("id", attachment.id);
+  const { data, error } = await client
+    .from("note_attachments")
+    .delete()
+    .eq("id", attachment.id)
+    .select("id");
   if (error) throw new Error(error.message);
+  if (!data || data.length === 0) {
+    throw new Error("Only the attachment uploader or note owner can delete this attachment");
+  }
 }
 
 /** Short-lived signed URL for downloading/playing a private attachment. */

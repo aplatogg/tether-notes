@@ -1,6 +1,7 @@
 import { describe, expect, test, vi } from "vitest";
 import {
   MAX_ATTACHMENT_BYTES,
+  removeAttachment,
   safeAttachmentMime,
   uploadAttachment,
 } from "./attachments";
@@ -119,5 +120,27 @@ describe("uploadAttachment", () => {
     expect(uploadOpts.contentType).toBe("application/octet-stream");
     const row = insert.mock.calls[0][0] as { mime: string };
     expect(row.mime).toBe("application/octet-stream");
+  });
+
+  test("removeAttachment throws when RLS deletes 0 rows", async () => {
+    const remove = vi.fn().mockResolvedValue({ error: null });
+    const select = vi.fn().mockResolvedValue({ data: [], error: null });
+    const eq = vi.fn().mockReturnValue({ select });
+    const client = {
+      storage: { from: () => ({ remove }) },
+      from: () => ({ delete: () => ({ eq }) }),
+    };
+
+    await expect(
+      removeAttachment(client as never, {
+        id: "00000000-0000-4000-8000-000000000001",
+        noteId: "00000000-0000-4000-8000-000000000002",
+        path: "owner/note/file.bin",
+        name: "file.bin",
+        mime: "application/octet-stream",
+        sizeBytes: 100,
+        createdAt: new Date().toISOString(),
+      }),
+    ).rejects.toThrow(/Only the attachment uploader or note owner/i);
   });
 });
