@@ -93,6 +93,7 @@ mod win_clipboard {
     extern "system" {
         fn OpenClipboard(hwnd_new_owner: isize) -> i32;
         fn EmptyClipboard() -> i32;
+        fn GetClipboardData(format: u32) -> *mut c_void;
         fn SetClipboardData(format: u32, mem: *mut c_void) -> *mut c_void;
         fn CloseClipboard() -> i32;
         fn RegisterClipboardFormatW(format_name: *const u16) -> u32;
@@ -103,7 +104,32 @@ mod win_clipboard {
         fn GlobalAlloc(flags: u32, bytes: usize) -> *mut c_void;
         fn GlobalLock(mem: *mut c_void) -> *mut c_void;
         fn GlobalUnlock(mem: *mut c_void) -> i32;
+        fn GlobalSize(mem: *mut c_void) -> usize;
         fn GlobalFree(mem: *mut c_void) -> *mut c_void;
+    }
+
+    fn read_global_bytes(format: u32) -> Option<Vec<u8>> {
+        if format == 0 {
+            return None;
+        }
+        unsafe {
+            let handle = GetClipboardData(format);
+            if handle.is_null() {
+                return None;
+            }
+            let size = GlobalSize(handle);
+            if size == 0 || size > super::MAX_CLIPBOARD_BYTES {
+                return None;
+            }
+            let ptr = GlobalLock(handle);
+            if ptr.is_null() {
+                return None;
+            }
+            let mut out = vec![0u8; size];
+            ptr::copy_nonoverlapping(ptr as *const u8, out.as_mut_ptr(), size);
+            GlobalUnlock(handle);
+            Some(out)
+        }
     }
 
     fn set_global_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
@@ -198,6 +224,15 @@ mod win_clipboard {
         }
 
         let result = (|| {
+            let cf_html = register_format("HTML Format");
+            let existing_pm_html = if html.is_some() && cf_html != 0 {
+                read_global_bytes(cf_html).filter(|bytes| {
+                    String::from_utf8_lossy(bytes).contains("data-pm-slice")
+                })
+            } else {
+                None
+            };
+
             if unsafe { EmptyClipboard() } == 0 {
                 return Err("EmptyClipboard failed".into());
             }
@@ -207,13 +242,14 @@ mod win_clipboard {
             let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
             set_global_bytes(CF_UNICODETEXT, &utf16_bytes)?;
 
-            if let Some(fragment) = html {
-                if !fragment.trim().is_empty() {
-                    let cf_html = register_format("HTML Format");
-                    if cf_html != 0 {
-                        let cf_html_bytes = build_cf_html(fragment);
-                        let _ = set_global_bytes(cf_html, &cf_html_bytes);
-                    }
+            if let Some(pm_bytes) = existing_pm_html {
+                if cf_html != 0 {
+                    let _ = set_global_bytes(cf_html, &pm_bytes);
+                }
+            } else if let Some(fragment) = html {
+                if !fragment.trim().is_empty() && cf_html != 0 {
+                    let cf_html_bytes = build_cf_html(fragment);
+                    let _ = set_global_bytes(cf_html, &cf_html_bytes);
                 }
             }
 

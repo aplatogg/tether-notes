@@ -112,13 +112,7 @@ function captureCurrentSelection(): { text: string; html: string | null } {
 export function installDesktopClipboardBridge(): () => void {
   if (!isTauriDesktop()) return () => {};
 
-  const onCopyOrCut = (event: ClipboardEvent) => {
-    const target = event.target;
-    if (target instanceof Element && target.closest(".ProseMirror")) {
-      // TipTap / ProseMirror writes its own structured data-pm-slice clipboard
-      // payload; overwriting it 45ms later strips node metadata on paste.
-      return;
-    }
+  const onCopyOrCut = () => {
     const { text, html } = captureCurrentSelection();
     if (!text) return;
 
