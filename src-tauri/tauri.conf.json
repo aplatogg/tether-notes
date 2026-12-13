@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Tether Notes",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "identifier": "com.tethernotes.app",
   "build": {
     "beforeDevCommand": "pnpm dev",
@@ -11,22 +11,9 @@
   },
   "app": {
     "withGlobalTauri": true,
-    "windows": [
-      {
-        "label": "main",
-        "title": "Tether Notes",
-        "width": 1280,
-        "height": 820,
-        "minWidth": 380,
-        "minHeight": 520,
-        "resizable": true,
-        "center": true,
-        "decorations": true,
-        "theme": "Light"
-      }
-    ],
+    "windows": [],
     "security": {
-      "csp": "default-src 'self'; script-src 'self' 'sha256-+9nGFOfuJlZ4N4z+M9pf0QQEE7IE4LRUVygHn/X5RM4=' 'sha256-/Myp25qNGi5S1SxvvqYtYuBIdJMkPBHR/c6+WKdNZaQ=' 'sha256-/px1PHLIcmRSJqSEVANuXX/2isAs2HbT3CKcNdwBmDo=' 'sha256-0He0VXmMS1VN16Zpr1bsIxPj1ZwvELeyF1steyLVVto=' 'sha256-1u+DdPvsoUpOAdrhjNT277HyutPv5ixIWE8FY7x15TY=' 'sha256-4TfdlxH1utaxmyyAx2gAr+yy+KrIPOzHSASDnX5qBRw=' 'sha256-5Ta0YtvoYRJ1JUAm05240Ks6+sPwatS/psZZD0kiqH0=' 'sha256-5yEa4CTVnEOW1sm27V0LJiczv7wk6lN8fCkT7k2H8fI=' 'sha256-7Wp7zliSmmn4Xc9LLUcDPXeboDOH93wgJv/4ZNbNhH8=' 'sha256-8+fFPUKVkJoyMM3YKGgyH5ApazqDtbzbwko3N7HbVnM=' 'sha256-DlN+mZEA6BPpCTzpV5GhosUOFXgZyOEXvzQI16Y7G3k=' 'sha256-HJ9L9VdAc6FfDj3gwtchkB3NtjJZ8Ub0PERK4UConbs=' 'sha256-INUrFSKl7nlqecVbyrzAfDqNGdLwS0gRBvwSdFmZDYY=' 'sha256-O0LLovdv3YJ85i0oVSitzQU9CGQMIZGgG59TYA/12u8=' 'sha256-OBTN3RiyCV4Bq7dFqZ5a2pAXjnCcCYeTJMO2I/LYKeo=' 'sha256-P8UDw5OFFpFQ8grEHIK5g6y+6pemv/WhqLEWiL7Rnf0=' 'sha256-P9/KXHZ76D3NC+YIoJl0oPAzronmTr5IlWjCp0LmGZo=' 'sha256-QVaZ02aXww2NoB/6q5o1Ar4G1SmtifdkoAIkjrbqsCw=' 'sha256-SzGkO7i9lNRm2oN/O7dVRF9Kslwj08AK82dzHJaRW3g=' 'sha256-TKjlcqX05INWQXgI/CyV1+OyCbcXHGLnedgu4ZrGhPg=' 'sha256-XwzPqV6G5NqMSiRJescluYXoDiYkUE5lvw5df7aDxoo=' 'sha256-ZBNTQlC3tV7FMFCvl+83v3dZvqIsUSBEe4uFLMTb0Wk=' 'sha256-a2KDOE6fbmxfywZPzJXRhqJ8vo/s2/O/mjtbyfXOynI=' 'sha256-bJKUFRliZb6qYkc0VhBU053Hct4qZew21cr0dIpi0Dw=' 'sha256-bWKjS0Hg95hi5VDIgdMp7WgTtNSFRjWJdkpI8EIpGgM=' 'sha256-c//GaQeZBcnmhaWWUf9QTMgGYEYRjUila5JHscHdwWg=' 'sha256-f2W6Z3ilFkSmcwDmVxCwnVr1dUMh1qhFT4Zx+S9Dpy0=' 'sha256-fzA8I11jzJIixw/yFGL1L4RfB4DQgYAwlmNAKCdeKfg=' 'sha256-hwCJYWWmdLX48ip/nNGBc4rxZkOVJ1cX8WaE7SxOfR4=' 'sha256-jefcwn1Qs3lRB/HefM+ZazsXCf6N6lZI6ygdXTsK5ig=' 'sha256-kOlcuEgJX3bOWMtVV1/KDOTHXe63InqVzBFXWbmn5hc=' 'sha256-mGbLDL8D6s2Zmv9OS3zaAF6fWGYIth0qJzpi7aMHo5w=' 'sha256-nLUYwynaQN1MdnpgJ5zmS/T/qvH+8rpbuiOJYAhEw+0=' 'sha256-u4PGlXCXETbWhHYRZTpVeyfMzFWXusltnKexRv0lvPg=' 'sha256-wcCGheRbg867I2kX/gkrpbeexMJsYEjGn6dFNPbGOek=' 'sha256-x7kfumfuHZ+5MqQS4+iCpRjyvsN+U453NWY1L3ScvaE=' 'sha256-xrKgJNRoDRpG9q0tmxp8R+otsjyA67vuXuncZiSsKB4=' 'sha256-yBluVuq5Wkgt9Kd4G7MWCgVc5RcPyb3400URicAh/zM=' 'sha256-zKM3YE6Q5Y2eqTAGJgSbIKPQGo/lnOKtIvsLak2mSMU=' 'sha256-zMyGsXSLbesNPrTz5fveoiWyb9RlZoeehWMfDUOPtVE='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' data: blob: https://*.supabase.co; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+      "csp": "default-src 'self'; script-src 'self' 'sha256-+5IOB/iEbqSM9n/BSvdoOGQSKLaaq/tIsMbLiVmSx04=' 'sha256-/4Lra2JZ9VklQg//g3vrj3DAyLN+3QlgR7XqFD//2FI=' 'sha256-1ip/My7pBGNSrTG9isWJGFgdxPKJ+hkt2y9szp7JLmQ=' 'sha256-1u+DdPvsoUpOAdrhjNT277HyutPv5ixIWE8FY7x15TY=' 'sha256-2zxRKPRAgOQNyPnF6c8Nk+dmu0Ig5U11Q4io7rhb9UY=' 'sha256-8+fFPUKVkJoyMM3YKGgyH5ApazqDtbzbwko3N7HbVnM=' 'sha256-87E3M4b07y2BGzrPpfP587laHU5QQUbQOGbJ8VNqUh0=' 'sha256-9JqHLnSGX/ZUAArSq/wtNBfxAf9ltzA8JCxxpjeS5KI=' 'sha256-9UmEO57yB/P0twc9h2Gp43DzNrhGueiEeAwo9cX85U8=' 'sha256-B5/qANhzliEqsqwSDTBXxoXGd77Ms3HSIDfu17XpkDk=' 'sha256-B5oQNWD9Zs0FHqkJI6cWJWL1Il9DQrQ8LRI+h0+IU2U=' 'sha256-Ej3onfG81xo+3TH+3UQaXk1/L7MNzNbiKHCWKqrL+Ig=' 'sha256-KH37aSdJ2J/5V8KyKIwCxkl6ifc2KHPqo/b5gc0HyQQ=' 'sha256-KUxDop6EWeflPAwn+ORF5aS5a5ERVfSEmt6Qc3sLs+8=' 'sha256-Kot7NoUNDelwDnYJU8W1ieYbYahxIeTik98ixGAlF5g=' 'sha256-L2LPxdmRL8JjWjZtAuN+E2UkcTcWdiK8hZTxzPlCBiY=' 'sha256-LjAkiXNqr31r47VSCDBQ10tkaSdIGzVALf3hqpGszLw=' 'sha256-M7ms7HXg9QaNmpn3zPEsfsKPet+kwZFjj7mNzwJ26nw=' 'sha256-NUUIkU4NbyWfX1V1p3+STWexahnAStOcWeVveMQo5Rs=' 'sha256-O0LLovdv3YJ85i0oVSitzQU9CGQMIZGgG59TYA/12u8=' 'sha256-OBTN3RiyCV4Bq7dFqZ5a2pAXjnCcCYeTJMO2I/LYKeo=' 'sha256-OW+vm9wlHLRWLDsVRiW2e/C5J2Inaos2535BMZ62/tQ=' 'sha256-PLAxuFST7YgHncfCkcy9xxPMAfHnKV+ta5vju678DQc=' 'sha256-PVfd2bVQjVPDMSPpVu2qtnU+iB8hujr7LtiV3Ze7LF8=' 'sha256-RdHQ/CgH1xzNvU67kWJpUFHLV/d3X/wpQYCIq8sKYhM=' 'sha256-RtJDNvW8hsKjgo99AJc3znVirVFuzGY7iFdUI4CtRCA=' 'sha256-ShMxvBlbVNWKJj+gaOeGU0uMB2YZRQzSL4cbIlxAv0s=' 'sha256-T/Av7HdFOOnQk50/LgIZ3iENQ+Ocki4PhVQitITHh1s=' 'sha256-U/3QOncTUmFoTj8EgRUnWUiOUofzUlxuNVS0johlFn0=' 'sha256-Xk4bKd25/TNKxA9XGi74BCGkuI0ngeBxyJwb5uz1CeA=' 'sha256-YDpo4fBTq9SLeSjGhI0wVEXQ9orX8T8d5HknQzbaBz4=' 'sha256-bJj4dOHByndhRYI3c9+dpL5JzjjKIJmTIvHen1fxNc8=' 'sha256-bWKjS0Hg95hi5VDIgdMp7WgTtNSFRjWJdkpI8EIpGgM=' 'sha256-f/qz01V7HgOGoeEJGSKHug4I6apU6jXs2CWf5BA+m0c=' 'sha256-iXfW5vGiDbpVCqnoXxkcvSpAIm/LJkrwZZoggABhyi4=' 'sha256-lH4TOZ4uAqmUYwAduNFwDwJcZRAVbvRT+SVtVhOfknc=' 'sha256-pVDcy6TtYjgpRn6GH/v/8BvO0AiwTnnRgYBeTSSeK54=' 'sha256-rXdiEPUDOgSdp/ZSYh7uoArCfr4o7JukfMirsABl/A4=' 'sha256-rk1balnuUiJu6DqjrFNAtnnPQy1/IYnM45jt3yAr5NY=' 'sha256-waaqOIKTV3Ah2KsDe1meN5U9VQItveYe916rD/Vey30='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https://*.supabase.co; media-src 'self' data: blob: https://*.supabase.co; font-src 'self' data:; connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
     }
   },
   "bundle": {

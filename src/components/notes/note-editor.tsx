@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Archive,
   ArchiveRestore,
@@ -14,11 +15,13 @@ import {
   LockOpen,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   Paperclip,
   Pin,
   PinOff,
   Printer,
   Save,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   UserPlus,
@@ -42,6 +45,14 @@ import { trashDaysLeft } from "@/lib/notes/trash";
 import type { Note } from "@/lib/notes/types";
 import type { Workspace } from "@/lib/supabase/workspaces";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+
+function safeGetSupabaseClient() {
+  try {
+    return getSupabaseBrowserClient();
+  } catch {
+    return null;
+  }
+}
 import {
   createShareLink,
   grantNoteToEmail,
@@ -130,6 +141,8 @@ export function NoteEditor({
   const [grantBusy, setGrantBusy] = useState(false);
   const [extrasOpen, setExtrasOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
+  const [mobileMetaOpen, setMobileMetaOpen] = useState(false);
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
   const exportWrapRef = useRef<HTMLDivElement>(null);
   const encryptSeqRef = useRef(0);
   const latestSeqByNoteRef = useRef<Record<string, number>>({});
@@ -140,13 +153,25 @@ export function NoteEditor({
   const titleInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!exportOpen) return;
+    if (!exportOpen && !mobileMoreOpen) return;
     const close = (event: MouseEvent) => {
-      if (!exportWrapRef.current?.contains(event.target as Node)) setExportOpen(false);
+      if (exportOpen && !exportWrapRef.current?.contains(event.target as Node)) {
+        setExportOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      setExportOpen(false);
+      setMobileMoreOpen(false);
     };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
-  }, [exportOpen]);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
+  }, [exportOpen, mobileMoreOpen]);
 
   useEffect(() => {
     if (!pinMode && !grantsOpen) return;
@@ -177,6 +202,7 @@ export function NoteEditor({
       setPinError(null);
       setGrantsOpen(false);
       setExportOpen(false);
+      setMobileMoreOpen(false);
     });
   }, [note?.id]);
 
@@ -435,7 +461,7 @@ export function NoteEditor({
       return;
     }
 
-    const client = getSupabaseBrowserClient();
+    const client = safeGetSupabaseClient();
     if (!client) {
       setShareError("Sharing needs the Supabase configuration.");
       return;
@@ -468,7 +494,7 @@ export function NoteEditor({
       return;
     }
 
-    const client = getSupabaseBrowserClient();
+    const client = safeGetSupabaseClient();
     if (!client) {
       setShareError("Sharing needs the Supabase configuration.");
       return;
@@ -490,7 +516,7 @@ export function NoteEditor({
   async function addGrant() {
     if (!note || !grantEmail.trim()) return;
 
-    const client = getSupabaseBrowserClient();
+    const client = safeGetSupabaseClient();
     if (!client) return;
 
     setGrantBusy(true);
@@ -510,7 +536,7 @@ export function NoteEditor({
   async function removeGrant(granteeId: string) {
     if (!note) return;
 
-    const client = getSupabaseBrowserClient();
+    const client = safeGetSupabaseClient();
     if (!client) return;
 
     setGrantBusy(true);
@@ -553,7 +579,7 @@ export function NoteEditor({
             <span className="editor-save-state" role="status">
               {noteStateLabel(note, isDirty, isLocalOnly)}
             </span>
-            <div className="editor-actions">
+            <div className="editor-actions desktop-editor-actions">
               <div className="export-control" ref={exportWrapRef}>
                 <button
                   className={exportOpen ? "icon-button is-active" : "icon-button"}
@@ -592,7 +618,7 @@ export function NoteEditor({
                       onClick={() => onDuplicate(displayBody)}
                       aria-label="Duplicate note"
                       title="Duplicate note"
-                      disabled={locked}
+                      disabled={locked || isTrashed}
                     >
                       <CopyPlus aria-hidden="true" />
                     </button>
@@ -603,8 +629,14 @@ export function NoteEditor({
                     type="button"
                     onClick={() => void copyShareLink()}
                     aria-label="Copy share link"
-                    title={isForeignWorkspaceNote ? "Only the note owner can create a share link" : "Copy share link"}
-                    disabled={shareBusy || locked || isTrashed || isForeignWorkspaceNote}
+                    title={
+                      isForeignWorkspaceNote
+                        ? "Only the note owner can create a share link"
+                        : note.lockHash
+                          ? "Locked notes cannot be shared by link"
+                          : "Copy share link"
+                    }
+                    disabled={shareBusy || locked || Boolean(note.lockHash) || isTrashed || isForeignWorkspaceNote}
                   >
                     {shareBusy ? <LoaderCircle className="spin" aria-hidden="true" /> : <Link2 aria-hidden="true" />}
                   </button>
@@ -649,6 +681,43 @@ export function NoteEditor({
                   </button>
                 </>
               )}
+            </div>
+            <div className="editor-actions mobile-editor-actions">
+              {!readOnly ? (
+                <>
+                  <ReminderControl note={note} readOnly={readOnly || isTrashed} onChange={onChange} />
+                  <button
+                    className={note.isPinned ? "icon-button is-active" : "icon-button"}
+                    type="button"
+                    onClick={onTogglePin}
+                    aria-label={note.isPinned ? "Unpin note" : "Pin note"}
+                    aria-pressed={note.isPinned}
+                    disabled={isTrashed}
+                  >
+                    {note.isPinned ? <PinOff aria-hidden="true" /> : <Pin aria-hidden="true" />}
+                  </button>
+                </>
+              ) : null}
+              {!locked ? (
+                <button
+                  className={mobileMetaOpen ? "icon-button is-active" : "icon-button"}
+                  type="button"
+                  onClick={() => setMobileMetaOpen((value) => !value)}
+                  aria-label="Toggle note details"
+                  aria-expanded={mobileMetaOpen}
+                >
+                  <SlidersHorizontal aria-hidden="true" />
+                </button>
+              ) : null}
+              <button
+                className={mobileMoreOpen ? "icon-button is-active" : "icon-button"}
+                type="button"
+                onClick={() => setMobileMoreOpen(true)}
+                aria-label="More note actions"
+                aria-expanded={mobileMoreOpen}
+              >
+                <MoreHorizontal aria-hidden="true" />
+              </button>
             </div>
           </header>
 
@@ -701,7 +770,7 @@ export function NoteEditor({
               <button
                 type="button"
                 onClick={() => {
-                  const client = getSupabaseBrowserClient();
+                  const client = safeGetSupabaseClient();
                   if (note && client) {
                     void revokeShareLink(client, note.id)
                       .then(() => setShare(null))
@@ -749,7 +818,10 @@ export function NoteEditor({
                   autoComplete="off"
                   maxLength={500}
                 />
-                <div className="editor-meta-bar" aria-label="Note metadata">
+                <div
+                  className={mobileMetaOpen ? "editor-meta-bar is-mobile-open" : "editor-meta-bar"}
+                  aria-label="Note metadata"
+                >
                   <WorkspaceSelect
                     note={note}
                     workspaces={workspaces}
@@ -782,7 +854,7 @@ export function NoteEditor({
                 </div>
                 {extrasOpen ? (
                   <div className="editor-extras">
-                    <AttachmentsPanel note={note} currentUserId={currentUserId} client={getSupabaseBrowserClient()} readOnly={readOnly || note.deletedAt !== null} />
+                    <AttachmentsPanel note={note} currentUserId={currentUserId} client={safeGetSupabaseClient()} readOnly={readOnly || note.deletedAt !== null} />
                     <AiSummaryPanel note={{ ...note, body: displayBody }} readOnly={readOnly} />
                   </div>
                 ) : null}
@@ -821,6 +893,7 @@ export function NoteEditor({
                     onChange={(event) => setGrantEmail(event.target.value)}
                     placeholder="name@example.com"
                   />
+                  {shareError ? <p className="form-error" role="alert">{shareError}</p> : null}
                   <div className="pin-actions">
                     <button className="secondary-button" type="button" onClick={() => setGrantsOpen(false)}>Close</button>
                     <button className="primary-button" type="submit" disabled={grantBusy || !grantEmail.trim()}>
@@ -886,13 +959,184 @@ export function NoteEditor({
               </form>
             </div>
           ) : null}
+          {mobileMoreOpen && typeof document !== "undefined"
+            ? createPortal(
+                <div
+                  className="mobile-more-backdrop"
+                  onClick={() => setMobileMoreOpen(false)}
+                >
+                  <div
+                    className="mobile-more-sheet"
+                    role="menu"
+                    aria-label="Note actions"
+                    onClick={(event) => event.stopPropagation()}
+                  >
+                    <div className="mobile-more-header">
+                      <span>Note actions</span>
+                      <button
+                        type="button"
+                        className="icon-button"
+                        onClick={() => setMobileMoreOpen(false)}
+                        aria-label="Close actions"
+                      >
+                        <X aria-hidden="true" />
+                      </button>
+                    </div>
+                    {!readOnly ? (
+                      <>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            handleSaveAction();
+                            setMobileMoreOpen(false);
+                          }}
+                          disabled={isTrashed}
+                        >
+                          <Save aria-hidden="true" /> Save now
+                        </button>
+                        {onDuplicate ? (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              onDuplicate(displayBody);
+                              setMobileMoreOpen(false);
+                            }}
+                            disabled={locked || isTrashed}
+                          >
+                            <CopyPlus aria-hidden="true" /> Duplicate note
+                          </button>
+                        ) : null}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            void copyShareLink();
+                          }}
+                          disabled={shareBusy || locked || Boolean(note.lockHash) || isTrashed || isForeignWorkspaceNote}
+                        >
+                          <Link2 aria-hidden="true" /> Copy share link
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            void openGrantsDialog();
+                          }}
+                          disabled={locked || Boolean(note.lockHash) || isTrashed || isForeignWorkspaceNote}
+                        >
+                          <UserPlus aria-hidden="true" /> Share with user
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMobileMoreOpen(false);
+                            void openPinModal(note.lockHash ? "remove" : "set");
+                          }}
+                          disabled={isForeignWorkspaceNote || isTrashed}
+                        >
+                          {note.lockHash ? <Lock aria-hidden="true" /> : <LockOpen aria-hidden="true" />}
+                          {note.lockHash ? "Remove lock" : "Lock note"}
+                        </button>
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            onToggleArchive();
+                            setMobileMoreOpen(false);
+                          }}
+                          disabled={isTrashed}
+                        >
+                          {note.isArchived ? <ArchiveRestore aria-hidden="true" /> : <Archive aria-hidden="true" />}
+                          {note.isArchived ? "Restore from archive" : "Archive note"}
+                        </button>
+                        <div className="mobile-more-divider" />
+                      </>
+                    ) : null}
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={locked}
+                      onClick={() => {
+                        exportSingleNote("md");
+                        setMobileMoreOpen(false);
+                      }}
+                    >
+                      <FileText aria-hidden="true" /> Export Markdown (.md)
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={locked}
+                      onClick={() => {
+                        exportSingleNote("txt");
+                        setMobileMoreOpen(false);
+                      }}
+                    >
+                      <FileText aria-hidden="true" /> Export Plain text (.txt)
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={locked}
+                      onClick={() => {
+                        exportSingleNote("json");
+                        setMobileMoreOpen(false);
+                      }}
+                    >
+                      <Download aria-hidden="true" /> Export JSON (.json)
+                    </button>
+                    <button
+                      type="button"
+                      role="menuitem"
+                      disabled={locked}
+                      onClick={() => {
+                        exportSingleNote("pdf");
+                        setMobileMoreOpen(false);
+                      }}
+                    >
+                      <Printer aria-hidden="true" /> Print / Save as PDF
+                    </button>
+                    {!readOnly ? (
+                      <>
+                        <div className="mobile-more-divider" />
+                        <button
+                          type="button"
+                          role="menuitem"
+                          className="is-danger"
+                          disabled={isTrashed}
+                          onClick={() => {
+                            onDelete();
+                            setMobileMoreOpen(false);
+                          }}
+                        >
+                          <Trash2 aria-hidden="true" /> Delete note
+                        </button>
+                      </>
+                    ) : null}
+                  </div>
+                </div>,
+                document.body,
+              )
+            : null}
         </>
       ) : (
         <div className="editor-empty-state">
           <FileText aria-hidden="true" />
           <h2>Select a note</h2>
           <p>Choose a note from the list or capture a new thought.</p>
-          <button className="primary-button" type="button" onClick={onCreate}>New note</button>
+          <div className="pin-actions">
+            <button className="primary-button" type="button" onClick={onCreate}>New note</button>
+            {focusMode && onToggleFocusMode ? (
+              <button className="secondary-button" type="button" onClick={onToggleFocusMode}>
+                Exit Focus mode
+              </button>
+            ) : null}
+          </div>
         </div>
       )}
     </section>

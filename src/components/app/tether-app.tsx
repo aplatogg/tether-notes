@@ -41,10 +41,12 @@ import {
 } from "lucide-react";
 import { AuthPanel } from "@/components/auth/auth-panel";
 import { CommandPalette, type ThemeMode } from "@/components/app/command-palette";
+import { applyDocumentTheme } from "@/components/pwa/theme-sync";
 import { NoteEditor } from "@/components/notes/note-editor";
 import { NoteList } from "@/components/notes/note-list";
 import { displayTitle } from "@/lib/notes/model";
 import {
+  clearLocalDesktopBackups,
   getSavedBackupDirectoryHandle,
   isTauriDesktop,
   pickBackupDirectory,
@@ -293,16 +295,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   }, [accountOpen]);
 
   useEffect(() => {
-    const applyTheme = (mode: ThemeMode) => {
-      const prefersDark =
-        typeof window !== "undefined" &&
-        typeof window.matchMedia === "function" &&
-        window.matchMedia("(prefers-color-scheme: dark)").matches;
-      const effectiveDark = mode === "dark" || (mode === "system" && prefersDark);
-      document.documentElement.setAttribute("data-theme", effectiveDark ? "dark" : "light");
-    };
-
-    applyTheme(themeMode);
+    applyDocumentTheme(themeMode);
     try {
       globalThis.localStorage?.setItem("tether-theme", themeMode);
     } catch {
@@ -311,7 +304,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
     if (themeMode !== "system" || typeof window.matchMedia !== "function") return;
     const media = window.matchMedia("(prefers-color-scheme: dark)");
-    const listener = () => applyTheme("system");
+    const listener = () => applyDocumentTheme("system");
     media.addEventListener("change", listener);
     return () => media.removeEventListener("change", listener);
   }, [themeMode]);
@@ -950,7 +943,14 @@ async function handleDeleteForever() {
       await deleteWorkspace(client, workspaceId);
       await refreshWorkspaces();
       if (selectedWorkspace === workspaceId) setSelectedWorkspace(null);
+      if (draft?.workspaceId === workspaceId) {
+        setDraft(null);
+        setSelectedId(null);
+        setIsDirty(false);
+        setMobilePane("list");
+      }
       setConfirmDeleteRow(null);
+      void workspace.retrySync();
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     }
@@ -958,14 +958,22 @@ async function handleDeleteForever() {
 
   async function handleDeleteWorkspace() {
     if (!client || !membersDialog) return;
+    const deletedId = membersDialog.id;
     setMembersBusy(true);
     setWorkspaceError(null);
     try {
-      await deleteWorkspace(client, membersDialog.id);
+      await deleteWorkspace(client, deletedId);
       await refreshWorkspaces();
       setMembersDialog(null);
       setConfirmDeleteWs(false);
-      if (selectedWorkspace === membersDialog.id) setSelectedWorkspace(null);
+      if (selectedWorkspace === deletedId) setSelectedWorkspace(null);
+      if (draft?.workspaceId === deletedId) {
+        setDraft(null);
+        setSelectedId(null);
+        setIsDirty(false);
+        setMobilePane("list");
+      }
+      void workspace.retrySync();
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -975,13 +983,21 @@ async function handleDeleteForever() {
 
   async function handleLeaveWorkspace() {
     if (!client || !membersDialog) return;
+    const leftId = membersDialog.id;
     setMembersBusy(true);
     setWorkspaceError(null);
     try {
-      await leaveWorkspace(client, membersDialog.id);
+      await leaveWorkspace(client, leftId);
       setWorkspaces(await listMyWorkspaces(client));
       setMembersDialog(null);
-      setSelectedWorkspace(null);
+      if (selectedWorkspace === leftId) setSelectedWorkspace(null);
+      if (draft?.workspaceId === leftId) {
+        setDraft(null);
+        setSelectedId(null);
+        setIsDirty(false);
+        setMobilePane("list");
+      }
+      void workspace.retrySync();
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1190,7 +1206,10 @@ async function handleDeleteForever() {
   }
 
   return (
-    <main className={focusMode ? "app-frame is-focus-mode" : "app-frame"}>
+    <main
+      className={focusMode ? "app-frame is-focus-mode" : "app-frame"}
+      data-mobile-view={mobilePane}
+    >
       {navOpen ? (
         <div
           className="nav-backdrop"
@@ -1395,7 +1414,18 @@ async function handleDeleteForever() {
             ["trash", Trash2, "Trash"],
           ] as const).map(([value, Icon, label]) => (
             <button
-              className={scope === value && !selectedTag ? "is-active" : undefined}
+              className={
+                scope === value &&
+                !selectedTag &&
+                !(
+                  value === "all" &&
+                  (selectedWorkspace !== null ||
+                    selectedFolder !== null ||
+                    selectedShareGroup !== null)
+                )
+                  ? "is-active"
+                  : undefined
+              }
               type="button"
               key={value}
               onClick={() => handleScope(value)}
@@ -2085,6 +2115,7 @@ function CloudWorkspace({
           const pending = await repository.listOutbox(session.user.id);
           if (pending.length === 0) {
             await repository.clearUserData(session.user.id);
+            await clearLocalDesktopBackups(session.user.id);
           }
         }
       }}

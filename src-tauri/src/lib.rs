@@ -25,6 +25,49 @@ fn write_atomic_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
     finalize.map_err(|err| format!("failed to finalize backup file: {err}"))
 }
 
+fn is_allowed_daily_backup_name(name: &str, suffix: &str) -> bool {
+    let expected_tail = format!("{suffix}.json");
+    let expected_len = "tether-notes-".len() + 10 + expected_tail.len();
+    if name.len() != expected_len
+        || !name.starts_with("tether-notes-")
+        || !name.ends_with(&expected_tail)
+    {
+        return false;
+    }
+    let date_part = &name["tether-notes-".len()..name.len() - expected_tail.len()];
+    if date_part.len() != 10 {
+        return false;
+    }
+    let bytes = date_part.as_bytes();
+    bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn prune_daily_backups(backup_dir: &std::path::Path, suffix: &str, keep: usize) {
+    let Ok(entries) = fs::read_dir(backup_dir) else {
+        return;
+    };
+    let mut daily_files: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name().to_str()?.to_string();
+            if is_allowed_daily_backup_name(&name, suffix) {
+                Some((name, entry.path()))
+            } else {
+                None
+            }
+        })
+        .collect();
+    daily_files.sort_by(|a, b| b.0.cmp(&a.0));
+    for (_, path) in daily_files.into_iter().skip(keep) {
+        let _ = fs::remove_file(path);
+    }
+}
+
 #[tauri::command]
 fn save_local_backup(
     app: tauri::AppHandle,
@@ -71,10 +114,44 @@ fn save_local_backup(
         if safe_date.len() == 10 {
             let daily_path = backup_dir.join(format!("tether-notes-{safe_date}{suffix}.json"));
             write_atomic_file(&daily_path, payload.as_bytes())?;
+            prune_daily_backups(&backup_dir, &suffix, 14);
         }
     }
 
     Ok(live_path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
+fn clear_local_backups(
+    app: tauri::AppHandle,
+    account_scope: Option<String>,
+) -> Result<(), String> {
+    let safe_scope: String = account_scope
+        .unwrap_or_default()
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(16)
+        .collect();
+    if safe_scope.is_empty() {
+        return Ok(());
+    }
+    let suffix = format!("-{safe_scope}.json");
+    let base_dir = app
+        .path()
+        .app_local_data_dir()
+        .map_err(|err| format!("failed to resolve app_local_data_dir: {err}"))?;
+    let backup_dir = base_dir.join("backups");
+    let Ok(entries) = fs::read_dir(&backup_dir) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with("tether-notes-") && name.ends_with(&suffix) {
+                let _ = fs::remove_file(entry.path());
+            }
+        }
+    }
+    Ok(())
 }
 
 const MAX_CLIPBOARD_BYTES: usize = 4 * 1024 * 1024;
@@ -253,15 +330,17 @@ mod win_clipboard {
                 }
             }
 
-            // Explicitly allow Windows Clipboard History (Win+V) to record the copy.
+            // Explicitly allow local Windows Clipboard History (Win+V) and
+            // actively block uploading note contents to Microsoft Cloud Clipboard.
             let allow_dword = 1u32.to_le_bytes();
+            let deny_dword = 0u32.to_le_bytes();
             let hist_fmt = register_format("CanIncludeInClipboardHistory");
             if hist_fmt != 0 {
                 let _ = set_global_bytes(hist_fmt, &allow_dword);
             }
             let cloud_fmt = register_format("CanUploadToCloudClipboard");
             if cloud_fmt != 0 {
-                let _ = set_global_bytes(cloud_fmt, &allow_dword);
+                let _ = set_global_bytes(cloud_fmt, &deny_dword);
             }
 
             Ok(())
@@ -316,6 +395,20 @@ fn toggle_mini(app: &tauri::AppHandle) {
     }
 }
 
+fn is_allowed_webview_url(url: &tauri::Url) -> bool {
+    matches!(url.scheme(), "tauri" | "asset" | "about" | "blob")
+        || matches!(
+            (url.scheme(), url.host_str()),
+            ("http" | "https", Some("tauri.localhost"))
+                | ("http", Some("localhost" | "127.0.0.1"))
+        )
+        || (url.scheme() == "https"
+            && url
+                .host_str()
+                .is_some_and(|h| h.ends_with(".supabase.co"))
+            && url.path().starts_with("/storage/v1/"))
+}
+
 fn create_mini_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     if app.get_webview_window(MINI_LABEL).is_some() {
         return Ok(());
@@ -332,6 +425,7 @@ fn create_mini_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         .visible(false)
         .shadow(true)
         .center()
+        .on_navigation(|url| is_allowed_webview_url(url))
         .build()?;
 
     Ok(())
@@ -345,7 +439,7 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         return;
     }
 
-    if let Ok(window) = WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::default())
+    match WebviewWindowBuilder::new(app, MAIN_LABEL, WebviewUrl::default())
         .title("Tether Notes")
         .inner_size(1280.0, 820.0)
         .min_inner_size(380.0, 520.0)
@@ -353,10 +447,16 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         .center()
         .decorations(true)
         .theme(Some(Theme::Light))
+        .on_navigation(|url| is_allowed_webview_url(url))
         .build()
     {
-        let _ = window.show();
-        let _ = window.set_focus();
+        Ok(window) => {
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+        Err(error) => {
+            eprintln!("main window unavailable: {error}");
+        }
     }
 }
 
@@ -396,8 +496,14 @@ pub fn run() {
                 })
                 .build(),
         )
-        .invoke_handler(tauri::generate_handler![save_local_backup, copy_to_clipboard])
+        .invoke_handler(tauri::generate_handler![
+            save_local_backup,
+            clear_local_backups,
+            copy_to_clipboard
+        ])
         .setup(|app| {
+            show_or_create_main_window(app.handle());
+
             // A failure here must never abort startup: another instance (or another
             // app) may already own the hotkey, which would otherwise force-close.
             if let Err(error) = create_mini_window(app.handle()) {

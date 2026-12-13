@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   EditorContent,
   Extension,
@@ -629,15 +630,43 @@ function ToolButton({ label, active, disabled, onClick, children }: ToolButtonPr
 function HighlightControl({ editor }: { editor: Editor }) {
   const [open, setOpen] = useState(false);
   const [color, setColor] = useState<HighlightColor>(() => getLastHighlightColor());
+  const [menuPos, setMenuPos] = useState<{ top: number; left: number } | null>(null);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (!open) return;
-    const close = (event: MouseEvent) => {
-      if (!wrapRef.current?.contains(event.target as globalThis.Node | null)) setOpen(false);
+    const updatePosition = () => {
+      const rect = wrapRef.current?.getBoundingClientRect();
+      if (!rect) return;
+      const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - 196));
+      const top = Math.min(rect.bottom + 6, Math.max(8, window.innerHeight - 220));
+      setMenuPos({ top, left });
+    };
+    updatePosition();
+    const close = (event: MouseEvent | TouchEvent) => {
+      const target = event.target as globalThis.Node | null;
+      if (wrapRef.current?.contains(target) || menuRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        setOpen(false);
+      }
     };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("touchstart", close);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("resize", updatePosition);
+    window.addEventListener("scroll", updatePosition, true);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("touchstart", close);
+      window.removeEventListener("keydown", onKeyDown, true);
+      window.removeEventListener("resize", updatePosition);
+      window.removeEventListener("scroll", updatePosition, true);
+    };
   }, [open]);
 
   const active = editor.isActive("highlight");
@@ -656,7 +685,14 @@ function HighlightControl({ editor }: { editor: Editor }) {
       <button
         type="button"
         className={active ? "format-button is-active has-caret" : "format-button has-caret"}
-        onClick={() => apply(color)}
+        onMouseDown={(event) => event.preventDefault()}
+        onClick={() => {
+          if (active) {
+            editor.chain().focus().unsetHighlight().run();
+          } else {
+            apply(color);
+          }
+        }}
         aria-label="Highlight"
         title="Highlight (Ctrl/Cmd+Shift+H)"
         aria-pressed={active}
@@ -667,6 +703,7 @@ function HighlightControl({ editor }: { editor: Editor }) {
       <button
         type="button"
         className="format-caret"
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => setOpen((value) => !value)}
         aria-label="Highlight colors"
         aria-expanded={open}
@@ -674,35 +711,45 @@ function HighlightControl({ editor }: { editor: Editor }) {
       >
         <ChevronDown aria-hidden="true" />
       </button>
-      {open ? (
-        <div className="highlight-menu" role="menu">
-          {HIGHLIGHT_COLORS.map((name) => (
-            <button
-              key={name}
-              type="button"
-              role="menuitem"
-              className={
-                name === shownColor ? "highlight-menu-item is-active" : "highlight-menu-item"
-              }
-              onClick={() => apply(name)}
+      {open && menuPos && typeof document !== "undefined"
+        ? createPortal(
+            <div
+              ref={menuRef}
+              className="highlight-menu is-portalled"
+              role="menu"
+              style={{ position: "fixed", top: `${menuPos.top}px`, left: `${menuPos.left}px`, zIndex: 90 }}
             >
-              <span className="highlight-dot" data-color={name} aria-hidden="true" />
-              {name}
-            </button>
-          ))}
-          <button
-            type="button"
-            role="menuitem"
-            className="highlight-menu-item"
-            onClick={() => {
-              editor.chain().focus().unsetHighlight().run();
-              setOpen(false);
-            }}
-          >
-            Remove highlight
-          </button>
-        </div>
-      ) : null}
+              {HIGHLIGHT_COLORS.map((name) => (
+                <button
+                  key={name}
+                  type="button"
+                  role="menuitem"
+                  className={
+                    name === shownColor ? "highlight-menu-item is-active" : "highlight-menu-item"
+                  }
+                  onMouseDown={(event) => event.preventDefault()}
+                  onClick={() => apply(name)}
+                >
+                  <span className="highlight-dot" data-color={name} aria-hidden="true" />
+                  {name}
+                </button>
+              ))}
+              <button
+                type="button"
+                role="menuitem"
+                className="highlight-menu-item"
+                onMouseDown={(event) => event.preventDefault()}
+                onClick={() => {
+                  editor.chain().focus().unsetHighlight().run();
+                  setOpen(false);
+                }}
+              >
+                Remove highlight
+              </button>
+            </div>,
+            document.body,
+          )
+        : null}
     </div>
   );
 }
@@ -774,8 +821,10 @@ function Toolbar({
       <button
         type="button"
         className={editor.isActive("heading", { level: 1 }) ? "format-button is-active" : "format-button"}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => editor.chain().focus().toggleHeading({ level: 1 }).run()}
         aria-label="Heading 1"
+        aria-pressed={editor.isActive("heading", { level: 1 })}
         title="Heading 1"
       >
         H1
@@ -783,8 +832,10 @@ function Toolbar({
       <button
         type="button"
         className={editor.isActive("heading", { level: 2 }) ? "format-button is-active" : "format-button"}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
         aria-label="Heading 2"
+        aria-pressed={editor.isActive("heading", { level: 2 })}
         title="Heading 2"
       >
         H2
@@ -792,8 +843,10 @@ function Toolbar({
       <button
         type="button"
         className={editor.isActive("heading", { level: 3 }) ? "format-button is-active" : "format-button"}
+        onMouseDown={(event) => event.preventDefault()}
         onClick={() => editor.chain().focus().toggleHeading({ level: 3 }).run()}
         aria-label="Heading 3"
+        aria-pressed={editor.isActive("heading", { level: 3 })}
         title="Heading 3"
       >
         H3
@@ -1437,6 +1490,7 @@ export function RichEditor({
             className={mobileToolbarOpen ? "is-active" : ""}
             onClick={() => setMobileToolbarOpen((prev) => !prev)}
             aria-label="Toggle formatting bar"
+            aria-expanded={mobileToolbarOpen}
             title="Formatting"
           >
             <SlidersHorizontal aria-hidden="true" />

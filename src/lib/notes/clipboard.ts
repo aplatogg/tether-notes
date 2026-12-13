@@ -67,6 +67,9 @@ function captureCurrentSelection(): { text: string; html: string | null } {
     active instanceof HTMLInputElement ||
     active instanceof HTMLTextAreaElement
   ) {
+    if (active instanceof HTMLInputElement && active.type === "password") {
+      return { text: "", html: null };
+    }
     const start = active.selectionStart ?? 0;
     const end = active.selectionEnd ?? 0;
     if (end > start) {

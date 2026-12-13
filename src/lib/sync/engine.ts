@@ -19,8 +19,8 @@ export interface SyncEngineState {
 
 export interface SyncAdapter {
   pull(userId: string): Promise<Note[]>;
-  upsert(note: Note): Promise<void>;
-  softDelete(note: Note): Promise<void>;
+  upsert(note: Note): Promise<Note | void>;
+  softDelete(note: Note): Promise<Note | void>;
   /** Permanent removal, used by the 30-day trash. */
   purge?(noteId: string): Promise<void>;
   subscribe?: (
@@ -189,7 +189,7 @@ async stop(): Promise<void> {
             }
           },
           (error) => {
-            if (this.stopping) return;
+            if (this.stopping || this.stopped) return;
             // A channel that errors or closes is dead: forget its handle and
             // drop it so the next online/poll tick can build a fresh one.
             if (this.releaseSubscription === release) {
@@ -203,16 +203,11 @@ async stop(): Promise<void> {
             });
           },
           async (noteId) => {
-            // A remote hard delete (e.g. trash purge on another device): drop the
-            // local row too, unless we have a pending local mutation for it.
-            const pending = (await this.repository.listOutbox(this.userId)).some(
-              (mutation) => mutation.noteId === noteId,
-            );
-            if (!pending) {
-              await this.repository.hardDelete(noteId);
-            }
+            // A remote hard delete (e.g. trash purge on another device): atomically
+            // drop the local row too, unless a local mutation is pending for it.
+            const deleted = await this.repository.applyRemoteHardDelete(noteId);
             await this.refreshPendingState();
-            if (!pending) {
+            if (deleted) {
               for (const listener of this.remoteListeners) listener({ type: "delete", noteId });
             }
           },
@@ -425,13 +420,29 @@ async stop(): Promise<void> {
 
     for (const mutation of mutations) {
       try {
-        if (mutation.kind === "delete") {
-          await this.adapter.softDelete(mutation.payload);
-        } else {
-          await this.adapter.upsert(mutation.payload);
-        }
+        const serverNote =
+          mutation.kind === "delete"
+            ? await this.adapter.softDelete(mutation.payload)
+            : await this.adapter.upsert(mutation.payload);
 
         await this.repository.removeMutation(mutation.noteId, mutation.operationId);
+
+        if (
+          serverNote &&
+          Date.parse(serverNote.updatedAt) !== Date.parse(mutation.payload.updatedAt)
+        ) {
+          const taggedServerNote =
+            serverNote.workspaceId && serverNote.userId !== this.userId
+              ? { ...serverNote, sharedFor: this.userId }
+              : serverNote;
+          const mergeResult = await this.repository.mergeRemote(taggedServerNote);
+          if (mergeResult === "applied") {
+            for (const listener of this.remoteListeners) {
+              listener({ type: "note", note: taggedServerNote });
+            }
+          }
+        }
+
         const syncedNote = await this.repository.get(mutation.noteId);
         if (syncedNote && this.lastPull) {
           const index = this.lastPull.findIndex((item) => item.id === syncedNote.id);

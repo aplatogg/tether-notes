@@ -128,7 +128,14 @@ export function htmlToMarkdown(html: string): string {
       const label = duration ? `[Voice note (${duration})]` : "[Voice note]";
       return `${transcript ? `${label} ${transcript}` : label}\n`;
     }
+    if (el.tagName.toLowerCase() === "div" && el.getAttribute("data-type") === "pdf-card") {
+      const name = el.getAttribute("data-name")?.trim() || "Document.pdf";
+      const size = el.getAttribute("data-size")?.trim();
+      return `${size ? `[PDF: ${name} (${size})]` : `[PDF: ${name}]`}\n`;
+    }
     switch (el.tagName.toLowerCase()) {
+      case "hr":
+        return "\n---\n";
       case "h1":
         return `\n# ${inline(el).trim()}\n`;
       case "h2":

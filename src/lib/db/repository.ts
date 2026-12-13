@@ -292,7 +292,12 @@ export class NotesRepository {
       async () => {
         const pendingMutation = await this.database.outbox.get(remote.id);
 
-        if (pendingMutation) {
+        if (
+          pendingMutation &&
+          (!remote.sharedFor ||
+            pendingMutation.userId === remote.sharedFor ||
+            pendingMutation.userId === remote.userId)
+        ) {
           return "ignored-pending";
         }
 
@@ -358,6 +363,18 @@ export class NotesRepository {
         return true;
       },
     );
+  }
+
+  /** Atomically removes a note only if no local outbox mutation is pending for it. */
+  async applyRemoteHardDelete(noteId: string): Promise<boolean> {
+    const id = z.string().min(1).parse(noteId);
+
+    return this.database.transaction("rw", this.database.notes, this.database.outbox, async () => {
+      const pending = await this.database.outbox.get(id);
+      if (pending) return false;
+      await this.database.notes.delete(id);
+      return true;
+    });
   }
 
   /** Permanently removes a note and any queued mutation for it (used by the trash). */
@@ -559,9 +576,7 @@ export class NotesRepository {
           ? await this.database.outbox
               .filter((mutation) => mutation.userId === null)
               .toArray()
-          : await this.database.outbox
-              .filter((mutation) => mutation.userId === ownerId)
-              .toArray();
+          : await this.database.outbox.where("userId").equals(ownerId).toArray();
     }
 
     return mutations.sort((left, right) => {
@@ -582,7 +597,7 @@ export class NotesRepository {
         .toArray();
       let claimed = 0;
       for (const mutation of legacy) {
-        if (!visibleNoteIds.has(mutation.noteId)) continue;
+        if (!visibleNoteIds.has(mutation.noteId) && mutation.payload.userId !== ownerId) continue;
         await this.database.outbox.put({ ...mutation, userId: ownerId });
         claimed += 1;
       }

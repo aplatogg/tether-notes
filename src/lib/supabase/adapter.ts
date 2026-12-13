@@ -144,10 +144,11 @@ export interface ShareMeta {
 
 /** Fetches owner emails and effective group labels for notes shared with the current user. */
 async function fetchShareMeta(client: SupabaseClient): Promise<ShareMeta> {
-  const owners = await client.rpc("my_shared_note_owners");
+  const [owners, groups] = await Promise.all([
+    client.rpc("my_shared_note_owners"),
+    client.rpc("my_shared_note_groups"),
+  ]);
   if (owners.error) throw new Error(owners.error.message);
-
-  const groups = await client.rpc("my_shared_note_groups");
   if (groups.error) throw new Error(groups.error.message);
 
   return {
@@ -196,37 +197,83 @@ export function combinePulledNotes(
   return [...own, ...granted];
 }
 
+const NOTES_PAGE_SIZE = 1000;
+
+async function pullAllOwnAndWorkspaceRows(client: SupabaseClient): Promise<unknown[]> {
+  const columns =
+    "id,user_id,title,body,tags,is_pinned,is_archived,lock_hash,reminder_at,folder,workspace_id,deleted_at,created_at,updated_at";
+  const allRows: unknown[] = [];
+
+  for (let from = 0; ; from += NOTES_PAGE_SIZE) {
+    const query = client
+      .from("notes")
+      .select(columns)
+      .order("updated_at", { ascending: true })
+      .order("id", { ascending: true }) as unknown as {
+      range?: (start: number, end: number) => Promise<{ data: unknown[] | null; error: { message?: string } | null }>;
+    } & Promise<{ data: unknown[] | null; error: { message?: string } | null }>;
+
+    const pageRes =
+      typeof query.range === "function"
+        ? await query.range(from, from + NOTES_PAGE_SIZE - 1)
+        : await query;
+    throwIfError(pageRes.error);
+
+    const rows = pageRes.data ?? [];
+    allRows.push(...rows);
+    if (typeof query.range !== "function" || rows.length < NOTES_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  return allRows;
+}
+
 async function pullNotes(client: SupabaseClient, userId: string): Promise<Note[]> {
   // Own + workspace notes come from the table (RLS); grant-shared notes come from
   // granted_notes(), which masks locked bodies/lock hashes server-side.
-  const [ownRes, grantedRes, meta] = await Promise.all([
-    client
-      .from("notes")
-      .select(
-        "id,user_id,title,body,tags,is_pinned,is_archived,lock_hash,reminder_at,folder,workspace_id,deleted_at,created_at,updated_at",
-      )
-      .order("updated_at", { ascending: true }),
+  const [ownRows, grantedRes, meta] = await Promise.all([
+    pullAllOwnAndWorkspaceRows(client),
     client.rpc("granted_notes"),
     fetchShareMeta(client),
   ]);
 
-  throwIfError(ownRes.error);
   throwIfError(grantedRes.error);
 
-  return combinePulledNotes(ownRes.data ?? [], grantedRes.data ?? [], userId, meta);
+  return combinePulledNotes(ownRows, grantedRes.data ?? [], userId, meta);
 }
 
 export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
-  const write = async (note: Note): Promise<void> => {
+  const write = async (note: Note): Promise<Note | void> => {
     // Ownership guard (the server enforces the same invariant via trigger): a
     // write must never claim a foreign author. Workspace notes carry their real
     // owner in note.userId, so collaborative edits keep the original author.
     if (note.userId === null) {
       throw new Error("Remote sync requires an authenticated user");
     }
-    const { error } = await client
+    const query = client
       .from("notes")
-      .upsert(noteToRemoteRow(note), { onConflict: "id" });
+      .upsert(noteToRemoteRow(note), { onConflict: "id" }) as unknown as {
+      select?: (columns: string) => {
+        maybeSingle?: () => Promise<{ data: unknown; error: { message?: string } | null }>;
+      };
+    } & Promise<{ error: { message?: string } | null }>;
+
+    if (typeof query?.select === "function") {
+      const selected = query.select(
+        "id,user_id,title,body,tags,is_pinned,is_archived,lock_hash,reminder_at,folder,workspace_id,deleted_at,created_at,updated_at",
+      );
+      if (typeof selected?.maybeSingle === "function") {
+        const { data, error } = await selected.maybeSingle();
+        throwIfError(error);
+        if (data) {
+          return remoteRowToNote(data, note.userId);
+        }
+        return;
+      }
+    }
+
+    const { error } = await query;
     throwIfError(error);
   };
 
@@ -242,7 +289,10 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
       const notesTable = client.from("notes") as unknown as {
         select?: (columns: string) => {
           eq: (column: string, value: string) => {
-            maybeSingle?: () => Promise<{ data: { user_id?: unknown } | null }>;
+            maybeSingle?: () => Promise<{
+              data: { user_id?: unknown } | null;
+              error?: { message?: string } | null;
+            }>;
           };
         };
       };
@@ -251,26 +301,41 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
         const authUserId = authData?.user?.id;
         const selectQuery = notesTable.select("user_id").eq("id", noteId);
         if (authUserId && typeof selectQuery.maybeSingle === "function") {
-          const { data: noteRow } = await selectQuery.maybeSingle();
-          if (noteRow && typeof noteRow.user_id === "string" && noteRow.user_id !== authUserId) {
+          const { data: noteRow, error: lookupError } = await selectQuery.maybeSingle();
+          throwIfError(lookupError ?? null);
+          if (noteRow === null) {
+            // Note was created offline (never pushed) or already purged remotely.
+            return;
+          }
+          if (typeof noteRow.user_id === "string" && noteRow.user_id !== authUserId) {
             throw new Error("Only the owner can permanently delete this note");
           }
         }
       }
       const attachmentsTable = client.from("note_attachments") as unknown as {
         select?: (columns: string) => {
-          eq: (column: string, value: string) => Promise<{ data: Array<{ path?: unknown }> | null }>;
+          eq: (
+            column: string,
+            value: string,
+          ) => Promise<{
+            data: Array<{ path?: unknown }> | null;
+            error?: { message?: string } | null;
+          }>;
         };
       };
       if (typeof attachmentsTable?.select === "function" && client.storage) {
-        const { data: attachments } = await attachmentsTable
+        const { data: attachments, error: attError } = await attachmentsTable
           .select("path")
           .eq("note_id", noteId);
+        throwIfError(attError ?? null);
         const paths = (attachments ?? [])
           .map((row) => (typeof row.path === "string" ? row.path : ""))
           .filter((path) => path.length > 0);
         if (paths.length > 0) {
-          await client.storage.from("attachments").remove(paths);
+          const { error: storageError } = await client.storage
+            .from("attachments")
+            .remove(paths);
+          throwIfError(storageError ?? null);
         }
       }
       // RLS silently deletes 0 rows when the caller is not the owner (workspace

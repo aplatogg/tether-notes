@@ -659,6 +659,73 @@ describe("SyncEngine", () => {
 
     expect(await repository.get("should-not-resurrect")).toBeUndefined();
   });
+
+  test("reconciles local state when server LWW keeps a newer row on upsert", async () => {
+    const localNote = makeNote({
+      id: "lww-note",
+      title: "Stale local",
+      updatedAt: "2026-11-24T10:00:00.000Z",
+    });
+    const serverNote = {
+      ...localNote,
+      title: "Newer server",
+      updatedAt: "2027-01-01T00:00:00.000Z",
+      syncStatus: "synced" as const,
+    };
+    await repository.localUpsert(localNote);
+
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({
+        pull: async () => [serverNote],
+        upsert: async () => serverNote,
+      }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    const remoteEvents: string[] = [];
+    engine.onRemote((ev) => {
+      if (ev.type === "note") remoteEvents.push(ev.note.title);
+    });
+
+    await engine.sync();
+
+    expect((await repository.get("lww-note"))?.title).toBe("Newer server");
+    expect(remoteEvents).toContain("Newer server");
+  });
+
+  test("ignores ISO format differences for the same timestamp on upsert", async () => {
+    const localNote = makeNote({
+      id: "iso-eq-note",
+      title: "Same instant",
+    });
+    const saved = await repository.localUpsert(localNote);
+    const sameInstantPlusOffset = saved.updatedAt.replace(/Z$/, "+00:00");
+    const serverNote = {
+      ...saved,
+      updatedAt: sameInstantPlusOffset,
+      syncStatus: "synced" as const,
+    };
+
+    const engine = new SyncEngine(
+      repository,
+      createAdapter({
+        pull: async () => [serverNote],
+        upsert: async () => serverNote,
+      }),
+      USER_ID,
+      { pollIntervalMs: 0, sleep: async () => undefined },
+    );
+
+    const remoteEvents: string[] = [];
+    engine.onRemote((ev) => {
+      if (ev.type === "note") remoteEvents.push(ev.note.id);
+    });
+
+    await engine.sync();
+    expect(remoteEvents).toEqual([]);
+  });
 });
 
 function flush(): Promise<void> {

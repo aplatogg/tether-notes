@@ -57,11 +57,24 @@ export function ReminderControl({
 
   useEffect(() => {
     if (!open) return;
-    const close = (event: MouseEvent) => {
+    const close = (event: MouseEvent | TouchEvent) => {
       if (!wrapRef.current?.contains(event.target as Node)) setOpen(false);
     };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(false);
+      }
+    };
     document.addEventListener("mousedown", close);
-    return () => document.removeEventListener("mousedown", close);
+    document.addEventListener("touchstart", close);
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => {
+      document.removeEventListener("mousedown", close);
+      document.removeEventListener("touchstart", close);
+      window.removeEventListener("keydown", onKeyDown, true);
+    };
   }, [open]);
 
   if (readOnly && !note.reminderAt) return null;
@@ -74,7 +87,7 @@ export function ReminderControl({
         aria-label={note.reminderAt ? "Edit reminder" : "Set reminder"}
         title={note.reminderAt ? `Reminder ${new Date(note.reminderAt).toLocaleString()}` : "Set reminder"}
         aria-pressed={Boolean(note.reminderAt)}
-        disabled={readOnly && !note.reminderAt}
+        disabled={readOnly}
         onClick={() => !readOnly && setOpen((open) => !open)}
       >
         {note.reminderAt ? <Bell aria-hidden="true" /> : <BellOff aria-hidden="true" />}
@@ -589,10 +602,9 @@ export function AttachmentsPanel({
 
 export function AiSummaryPanel({
   note,
-  readOnly,
 }: {
   note: Note;
-  readOnly: boolean;
+  readOnly?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   const [config, setConfig] = useState<AiConfig | null>(null);
@@ -710,7 +722,7 @@ export function AiSummaryPanel({
                 Key saved on this device · {config.model} @ {config.endpoint.replace(/^https?:\/\//u, "")}
               </p>
               <div className="ai-actions">
-                <button type="button" className="primary-button" onClick={() => void runSummary()} disabled={busy || readOnly}>
+                <button type="button" className="primary-button" onClick={() => void runSummary()} disabled={busy}>
                   {busy ? "Summarizing…" : "Summarize this note"}
                 </button>
                 <button

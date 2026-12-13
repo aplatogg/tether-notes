@@ -2,9 +2,13 @@ import type { Metadata, Viewport } from "next";
 import { connection } from "next/server";
 import type { ReactNode } from "react";
 import { ServiceWorkerRegistration } from "@/components/pwa/service-worker-registration";
+import { ThemeSync } from "@/components/pwa/theme-sync";
 import "@fontsource/ibm-plex-sans/400.css";
+import "@fontsource/ibm-plex-sans/400-italic.css";
 import "@fontsource/ibm-plex-sans/500.css";
 import "@fontsource/ibm-plex-sans/600.css";
+import "@fontsource/ibm-plex-sans/600-italic.css";
+import "@fontsource/ibm-plex-sans/700.css";
 import "./globals.css";
 import "./highlights.css";
 
@@ -44,7 +48,10 @@ export const viewport: Viewport = {
   width: "device-width",
   initialScale: 1,
   viewportFit: "cover",
-  themeColor: "#d8e1e5",
+  themeColor: [
+    { media: "(prefers-color-scheme: light)", color: "#d8e1e5" },
+    { media: "(prefers-color-scheme: dark)", color: "#0d1316" },
+  ],
 };
 
 export default async function RootLayout({ children }: Readonly<{ children: ReactNode }>) {
@@ -60,6 +67,7 @@ export default async function RootLayout({ children }: Readonly<{ children: Reac
   return (
     <html lang="en">
       <body>
+        <ThemeSync />
         <ServiceWorkerRegistration />
         {children}
       </body>

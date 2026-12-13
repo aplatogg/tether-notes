@@ -151,6 +151,21 @@ async function writeToDirectoryHandle(
   await writable.close();
 }
 
+export async function clearLocalDesktopBackups(userId?: string | null): Promise<void> {
+  if (typeof window === "undefined" || !userId) return;
+  const w = window as WindowWithMirrorApis;
+  if (typeof w.__TAURI_INTERNALS__?.invoke !== "function") return;
+  const accountScope = userId.replace(/[^a-zA-Z0-9_-]/g, "").slice(0, 12);
+  if (!accountScope) return;
+  try {
+    await w.__TAURI_INTERNALS__.invoke("clear_local_backups", {
+      accountScope,
+    });
+  } catch {
+    // Ignore background desktop cleanup failure
+  }
+}
+
 export async function mirrorNotesToLocalDisk(
   notes: Note[],
   userId?: string | null,

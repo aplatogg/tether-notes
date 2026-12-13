@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { Session, SupabaseClient } from "@supabase/supabase-js";
 import { ArrowUpRight, Check, LoaderCircle } from "lucide-react";
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
-import { displayTitle } from "@/lib/notes/model";
+import { DEFAULT_GROUP, displayTitle } from "@/lib/notes/model";
 import { miniPrefillFromSearch } from "@/lib/notes/mini";
 import { bodyToPlainText, isHtmlBody } from "@/lib/notes/rich";
 import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
@@ -104,7 +104,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
         await workspace.saveNote({ ...existing, title, body });
       } else {
         const draft = await workspace.createNote();
-        await workspace.saveNote({ ...draft, title, body });
+        await workspace.saveNote({ ...draft, title, body, folder: DEFAULT_GROUP });
       }
 
       setText("");
@@ -112,6 +112,8 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
       setSaved(true);
       window.setTimeout(() => setSaved(false), 1400);
       if (!targetId) await hideWindow();
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : String(error));
     } finally {
       setSaving(false);
     }
