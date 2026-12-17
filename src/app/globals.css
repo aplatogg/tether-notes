@@ -881,10 +881,10 @@ button:disabled {
   flex: 1;
   flex-direction: column;
   width: 100%;
-  max-width: 860px;
+  max-width: none;
   margin-inline: auto;
   min-height: 0;
-  padding: 28px clamp(24px, 5vw, 72px) 10px;
+  padding: 24px clamp(20px, 2.5vw, 40px) 10px;
 }
 
 .title-input,
@@ -2759,6 +2759,11 @@ button:disabled {
 
 .app-frame.is-focus-mode .workspace-panes {
   grid-template-columns: minmax(0, 1fr);
+}
+
+.app-frame.is-focus-mode .editor-fields {
+  max-width: 1280px;
+  margin-inline: auto;
 }
 
 .focus-toggle {
