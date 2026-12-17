@@ -179,10 +179,11 @@ export async function attachmentUrl(
   client: SupabaseClient,
   path: string,
   expiresSeconds = 3600,
+  options?: { download?: boolean | string },
 ): Promise<string> {
-  const { data, error } = await client.storage
-    .from(BUCKET)
-    .createSignedUrl(path, expiresSeconds);
+  const { data, error } = options?.download
+    ? await client.storage.from(BUCKET).createSignedUrl(path, expiresSeconds, { download: options.download })
+    : await client.storage.from(BUCKET).createSignedUrl(path, expiresSeconds);
 
   if (error) throw new Error(error.message);
   return data.signedUrl;

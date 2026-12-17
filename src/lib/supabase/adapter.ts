@@ -174,6 +174,27 @@ function applyShareMeta(note: Note, meta: ShareMeta): Note {
   return note;
 }
 
+function sanitizePulledRow(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as Record<string, unknown>;
+  return {
+    ...obj,
+    ...(typeof obj.title === "string" && obj.title.length > 500
+      ? { title: obj.title.slice(0, 500) }
+      : {}),
+    ...(typeof obj.folder === "string" && obj.folder.length > 60
+      ? { folder: obj.folder.slice(0, 60) }
+      : {}),
+    ...(Array.isArray(obj.tags)
+      ? {
+          tags: obj.tags
+            .slice(0, 20)
+            .map((t) => (typeof t === "string" && t.length > 50 ? t.slice(0, 50) : t)),
+        }
+      : {}),
+  };
+}
+
 /**
  * Combines the two pull sources without duplicates: a note that is visible both
  * via the table (own / workspace) and via granted_notes() must appear once.
@@ -188,7 +209,7 @@ export function combinePulledNotes(
     (ownRows as Array<{ id: string }>).map((row) => row.id),
   );
   const own = (ownRows as readonly unknown[]).map((row) =>
-    applyShareMeta(remoteRowToNote(row, currentUserId), meta),
+    applyShareMeta(remoteRowToNote(sanitizePulledRow(row), currentUserId), meta),
   );
   const granted = (grantedRows as readonly unknown[])
     .filter((row) => !ownIds.has((row as { id: string }).id))
@@ -199,29 +220,78 @@ export function combinePulledNotes(
 
 const NOTES_PAGE_SIZE = 1000;
 
+type PullPageResult = {
+  data: unknown[] | null;
+  error: { message?: string } | null;
+};
+
 async function pullAllOwnAndWorkspaceRows(client: SupabaseClient): Promise<unknown[]> {
   const columns =
     "id,user_id,title,body,tags,is_pinned,is_archived,lock_hash,reminder_at,folder,workspace_id,deleted_at,created_at,updated_at";
   const allRows: unknown[] = [];
+  const seenIds = new Set<string>();
+  let cursorUpdatedAt: string | null = null;
+  let cursorId: string | null = null;
 
-  for (let from = 0; ; from += NOTES_PAGE_SIZE) {
-    const query = client
+  for (let page = 0; page < 500; page += 1) {
+    const baseQuery = client
       .from("notes")
       .select(columns)
       .order("updated_at", { ascending: true })
       .order("id", { ascending: true }) as unknown as {
-      range?: (start: number, end: number) => Promise<{ data: unknown[] | null; error: { message?: string } | null }>;
-    } & Promise<{ data: unknown[] | null; error: { message?: string } | null }>;
+      or?: (filters: string) => {
+        limit?: (count: number) => Promise<PullPageResult>;
+      };
+      limit?: (count: number) => Promise<PullPageResult>;
+      range?: (start: number, end: number) => Promise<PullPageResult>;
+    } & Promise<PullPageResult>;
 
-    const pageRes =
-      typeof query.range === "function"
-        ? await query.range(from, from + NOTES_PAGE_SIZE - 1)
-        : await query;
+    let pageRes: PullPageResult;
+    let usedKeyset = false;
+    if (typeof baseQuery.limit === "function" && (!cursorUpdatedAt || typeof baseQuery.or === "function")) {
+      usedKeyset = true;
+      if (cursorUpdatedAt && cursorId && typeof baseQuery.or === "function") {
+        const filtered = baseQuery.or(
+          `updated_at.gt.${cursorUpdatedAt},and(updated_at.eq.${cursorUpdatedAt},id.gt.${cursorId})`,
+        );
+        pageRes =
+          typeof filtered.limit === "function"
+            ? await filtered.limit(NOTES_PAGE_SIZE)
+            : await (filtered as unknown as Promise<PullPageResult>);
+      } else {
+        pageRes = await baseQuery.limit(NOTES_PAGE_SIZE);
+      }
+    } else if (typeof baseQuery.range === "function") {
+      const from = page * NOTES_PAGE_SIZE;
+      pageRes = await baseQuery.range(from, from + NOTES_PAGE_SIZE - 1);
+    } else {
+      pageRes = await baseQuery;
+    }
+
     throwIfError(pageRes.error);
-
     const rows = pageRes.data ?? [];
-    allRows.push(...rows);
-    if (typeof query.range !== "function" || rows.length < NOTES_PAGE_SIZE) {
+    if (rows.length === 0) break;
+
+    for (const row of rows) {
+      const id = (row as { id?: unknown })?.id;
+      if (typeof id === "string") {
+        if (seenIds.has(id)) continue;
+        seenIds.add(id);
+      }
+      allRows.push(row);
+    }
+
+    if (usedKeyset) {
+      const last = rows[rows.length - 1] as { updated_at?: unknown; id?: unknown } | undefined;
+      const nextTs = typeof last?.updated_at === "string" ? last.updated_at : null;
+      const nextId = typeof last?.id === "string" ? last.id : null;
+      if (!nextTs || !nextId || (nextTs === cursorUpdatedAt && nextId === cursorId)) {
+        break;
+      }
+      cursorUpdatedAt = nextTs;
+      cursorId = nextId;
+      if (rows.length < NOTES_PAGE_SIZE) break;
+    } else if (typeof baseQuery.range !== "function" || rows.length < NOTES_PAGE_SIZE) {
       break;
     }
   }
@@ -277,13 +347,48 @@ export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
     throwIfError(error);
   };
 
+  const softDeleteOnly = async (note: Note): Promise<Note | void> => {
+    if (note.userId === null) {
+      throw new Error("Remote sync requires an authenticated user");
+    }
+    const table = client.from("notes") as unknown as {
+      update?: (row: RemoteNoteRow) => {
+        eq: (column: string, value: string) => {
+          select?: (columns: string) => {
+            maybeSingle?: () => Promise<{ data: unknown; error: { message?: string } | null }>;
+          };
+        } & Promise<{ error: { message?: string } | null }>;
+      };
+    };
+    if (typeof table.update !== "function") {
+      return write(note);
+    }
+    const row = noteToRemoteRow(note);
+    const eqQuery = table.update(row).eq("id", note.id);
+    if (typeof eqQuery.select === "function") {
+      const selected = eqQuery.select(
+        "id,user_id,title,body,tags,is_pinned,is_archived,lock_hash,reminder_at,folder,workspace_id,deleted_at,created_at,updated_at",
+      );
+      if (typeof selected?.maybeSingle === "function") {
+        const { data, error } = await selected.maybeSingle();
+        throwIfError(error);
+        if (data) {
+          return remoteRowToNote(data, note.userId);
+        }
+        return;
+      }
+    }
+    const { error } = await eqQuery;
+    throwIfError(error);
+  };
+
   return {
     async pull(userId) {
       return pullNotes(client, userId);
     },
 
     upsert: write,
-    softDelete: write,
+    softDelete: softDeleteOnly,
 
     async purge(noteId) {
       const notesTable = client.from("notes") as unknown as {

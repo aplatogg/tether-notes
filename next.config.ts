@@ -32,10 +32,12 @@ const nextConfig: NextConfig = isTauriBuild
   ? {
       output: "export",
       trailingSlash: true,
+      poweredByHeader: false,
       images: { unoptimized: true },
       // Security headers live in tauri.conf.json; static exports ignore headers().
     }
   : {
+      poweredByHeader: false,
       async headers() {
         return [
           {

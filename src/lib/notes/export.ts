@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { isLockSecret } from "./lock";
 import type { Note } from "./types";
 import { bodyToPlainText, isHtmlBody, sanitizeHtml } from "./rich";
 
@@ -129,8 +130,8 @@ export function htmlToMarkdown(html: string): string {
       return `${transcript ? `${label} ${transcript}` : label}\n`;
     }
     if (el.tagName.toLowerCase() === "div" && el.getAttribute("data-type") === "pdf-card") {
-      const name = el.getAttribute("data-name")?.trim() || "Document.pdf";
-      const size = el.getAttribute("data-size")?.trim();
+      const name = (el.getAttribute("data-pdf-name") ?? el.getAttribute("data-name"))?.trim() || "Document.pdf";
+      const size = (el.getAttribute("data-pdf-size") ?? el.getAttribute("data-size"))?.trim();
       return `${size ? `[PDF: ${name} (${size})]` : `[PDF: ${name}]`}\n`;
     }
     switch (el.tagName.toLowerCase()) {
@@ -250,17 +251,22 @@ function normalizeIsoTimestamp(value: string | null | undefined): string | null 
   return new Date(parsed).toISOString();
 }
 
+export const UUID_RE =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
 export function parseImportJson(text: string): Note[] {
   const parsed = exportFileSchema.parse(JSON.parse(text));
   const now = new Date().toISOString();
   return parsed.notes.map((value) => {
     const note = importNoteSchema.parse(value) as Note;
+    const lockHash = note.lockHash && isLockSecret(note.lockHash) ? note.lockHash : null;
     const body =
       isHtmlBody(note.body) && typeof window !== "undefined"
         ? sanitizeHtml(note.body)
         : note.body;
     return {
       ...note,
+      lockHash,
       body,
       createdAt: normalizeIsoTimestamp(note.createdAt) ?? now,
       updatedAt: normalizeIsoTimestamp(note.updatedAt) ?? now,
@@ -282,8 +288,8 @@ export function downloadText(filename: string, text: string, mime = "application
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 }
 
-export function notePlainText(note: Note): string {
-  return isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;
+export function notePlainText(note: Note, options?: { skipCache?: boolean }): string {
+  return isHtmlBody(note.body) ? bodyToPlainText(note.body, options) : note.body;
 }
 
 /** Formats a single note as a clean plain-text (.txt) file. */

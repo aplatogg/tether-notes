@@ -122,14 +122,28 @@ export function isSafeHref(value: string): boolean {
   if (HAS_CONTROL_CHARS.test(trimmed)) return false;
   if (PROTOCOL_RELATIVE.test(trimmed)) return false;
   if (SAFE_HREF_SCHEME.test(trimmed)) return true;
-  if (SAFE_PDF_HREF_SCHEME.test(trimmed)) return true;
+  if (isSafePdfHref(trimmed)) return true;
   return isSafeRelativeUrl(trimmed);
 }
 
 export function isSafePdfHref(value: string): boolean {
   const trimmed = value.trim();
   if (HAS_CONTROL_CHARS.test(trimmed)) return false;
-  return SAFE_PDF_HREF_SCHEME.test(trimmed);
+  if (!SAFE_PDF_HREF_SCHEME.test(trimmed)) return false;
+  const payload = trimmed.slice(trimmed.indexOf(",") + 1).trim();
+  // "%PDF-" in base64 always begins with "JVBERi0" (prevents arbitrary binary/script smuggling under application/pdf).
+  return payload.startsWith("JVBERi0");
+}
+
+export function sanitizePdfDownloadName(raw: string | null | undefined): string {
+  const cleaned = (raw ?? "document")
+    .replace(/\.pdf$/i, "")
+    .replace(/[^\w()\- ]+/gu, "_")
+    .replace(/_+/gu, "_")
+    .slice(0, 100)
+    .trim()
+    .replace(/^[_ ]+|[_ ]+$/gu, "");
+  return `${cleaned || "document"}.pdf`;
 }
 
 export function isSafeImgSrc(value: string): boolean {
@@ -207,19 +221,25 @@ function ensurePurify(): typeof DOMPurify | null {
         // fake-password-field shape a phishing overlay needs.
         const type = (element.getAttribute("type") ?? "").toLowerCase();
         const parent = element.parentElement;
+        const taskItem = closestTaskItem(element);
         const validTaskCheckbox =
-          type === "checkbox" && parent?.tagName === "LABEL" && closestTaskItem(element) !== null;
+          type === "checkbox" && parent?.tagName === "LABEL" && taskItem !== null;
         if (!validTaskCheckbox) {
           element.remove();
           return;
         }
         for (const attribute of [...element.attributes]) {
-          if (attribute.name !== "type" && attribute.name !== "disabled") {
+          if (attribute.name !== "type" && attribute.name !== "disabled" && attribute.name !== "checked") {
             element.removeAttribute(attribute.name);
           }
         }
         element.setAttribute("type", "checkbox");
         element.setAttribute("disabled", "");
+        if (taskItem.getAttribute("data-checked") === "true") {
+          element.setAttribute("checked", "");
+        } else {
+          element.removeAttribute("checked");
+        }
         return;
       }
 
@@ -234,11 +254,20 @@ function ensurePurify(): typeof DOMPurify | null {
         if (HAS_CONTROL_CHARS.test(href)) {
           element.removeAttribute("href");
           element.removeAttribute("target");
+          element.removeAttribute("download");
         } else if (/^(?:https?:|mailto:)/i.test(href)) {
           // Relative links stay in-app; external ones open in a new tab safely.
           element.setAttribute("target", "_blank");
+          element.removeAttribute("download");
         } else {
           element.removeAttribute("target");
+          if (element.hasAttribute("download")) {
+            if (!isSafePdfHref(href)) {
+              element.removeAttribute("download");
+            } else {
+              element.setAttribute("download", sanitizePdfDownloadName(element.getAttribute("download")));
+            }
+          }
         }
       }
     });
@@ -266,7 +295,7 @@ export function sanitizeHtml(html: string): string {
       "data-type", "data-checked", "data-color", "data-note-link", "data-note-id",
       "data-pdf-name", "data-pdf-size", "data-pdf-download", "data-duration",
       "data-transcript", "colspan", "rowspan", "colwidth", "start",
-      "type", "disabled",
+      "type", "disabled", "checked",
     ],
   });
 }
@@ -294,21 +323,29 @@ function htmlToPlainTextFast(html: string): string {
     .trim();
 }
 
-/** Plain text used for list previews, search and titles. */
-export function bodyToPlainText(body: string): string {
-  if (!body || body.startsWith("enc:v1:")) return "";
+export function clearPlainTextCache(): void {
+  plainTextCache.clear();
+}
 
-  const cached = plainTextCache.get(body);
-  if (cached !== undefined) return cached;
+/** Plain text used for list previews, search and titles. */
+export function bodyToPlainText(body: string, options?: { skipCache?: boolean }): string {
+  if (!body || body.startsWith("enc:v1:") || body.startsWith("enc:v2:")) return "";
+
+  if (!options?.skipCache) {
+    const cached = plainTextCache.get(body);
+    if (cached !== undefined) return cached;
+  }
 
   const html = isHtmlBody(body) ? body : markdownToHtml(body);
   const text = htmlToPlainTextFast(html);
 
-  if (plainTextCache.size >= PLAIN_TEXT_CACHE_LIMIT) {
-    const oldestKey = plainTextCache.keys().next().value;
-    if (oldestKey !== undefined) plainTextCache.delete(oldestKey);
+  if (!options?.skipCache) {
+    if (plainTextCache.size >= PLAIN_TEXT_CACHE_LIMIT) {
+      const oldestKey = plainTextCache.keys().next().value;
+      if (oldestKey !== undefined) plainTextCache.delete(oldestKey);
+    }
+    plainTextCache.set(body, text);
   }
-  plainTextCache.set(body, text);
 
   return text;
 }

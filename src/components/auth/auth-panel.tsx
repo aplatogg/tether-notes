@@ -1,6 +1,7 @@
 "use client";
 
 import { useState, type FormEvent } from "react";
+import Link from "next/link";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { ArrowRight, LoaderCircle } from "lucide-react";
 
@@ -149,7 +150,7 @@ export function AuthPanel({ client, initialError = null, onContinueLocal }: Auth
           ) : null}
         </form>
         <p className="auth-foot">
-          <a href="/privacy">Privacy</a>
+          <Link href="/privacy">Privacy</Link>
         </p>
       </section>
     </main>

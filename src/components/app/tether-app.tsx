@@ -46,12 +46,15 @@ import { NoteEditor } from "@/components/notes/note-editor";
 import { NoteList } from "@/components/notes/note-list";
 import { displayTitle } from "@/lib/notes/model";
 import {
+  clearBackupDirectory,
   clearLocalDesktopBackups,
   getSavedBackupDirectoryHandle,
   isTauriDesktop,
   pickBackupDirectory,
   supportsDirectoryPicker,
 } from "@/lib/notes/local-mirror";
+import { clearAiConfig } from "@/lib/ai/summary";
+import { clearPlainTextCache } from "@/lib/notes/rich";
 import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
 import {
   DEFAULT_GROUP,
@@ -66,6 +69,7 @@ import {
   sortNotes,
 } from "@/lib/notes/model";
 import {
+  UUID_RE,
   downloadText,
   exportNotesJson,
   parseImportFileContent,
@@ -186,11 +190,21 @@ interface WorkspaceProps {
   adapter: SyncAdapter | null;
   client: SupabaseClient | null;
   onSignOut?: () => Promise<void>;
+  onDeleteAccount?: () => Promise<void>;
   onSignIn?: () => void;
   bootWarning?: string | null;
 }
 
-function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, bootWarning }: WorkspaceProps) {
+function NotesWorkspace({
+  userId,
+  email,
+  adapter,
+  client,
+  onSignOut,
+  onDeleteAccount,
+  onSignIn,
+  bootWarning,
+}: WorkspaceProps) {
   const workspace = useNotesWorkspace(userId, adapter);
   const [warningDismissed, setWarningDismissed] = useState(false);
   const [scope, setScope] = useState<NoteScope>("all");
@@ -266,6 +280,8 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   const [navOpen, setNavOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
   const [themeMode, setThemeMode] = useState<ThemeMode>(() => {
@@ -282,6 +298,35 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   const draftRevision = useRef(0);
   const autosaveTimerRef = useRef<number | null>(null);
   const lastFlushedRevisionRef = useRef(-1);
+  const selectedIdRef = useRef<string | null>(selectedId);
+  const activeDraftRef = useRef<Note | null>(null);
+  useEffect(() => {
+    selectedIdRef.current = selectedId;
+  }, [selectedId]);
+
+  // Keep mobile viewport height synced with the visualViewport so iOS/Android
+  // virtual keyboards don't push the floating toolbar or editor cursor off-screen.
+  useEffect(() => {
+    const vv = typeof window !== "undefined" ? window.visualViewport : null;
+    if (!vv) return;
+    const syncViewportHeight = () => {
+      if (window.innerWidth <= 820) {
+        document.documentElement.style.setProperty("--vvh", `${Math.round(vv.height)}px`);
+      } else {
+        document.documentElement.style.removeProperty("--vvh");
+      }
+    };
+    syncViewportHeight();
+    vv.addEventListener("resize", syncViewportHeight);
+    vv.addEventListener("scroll", syncViewportHeight);
+    window.addEventListener("resize", syncViewportHeight);
+    return () => {
+      vv.removeEventListener("resize", syncViewportHeight);
+      vv.removeEventListener("scroll", syncViewportHeight);
+      window.removeEventListener("resize", syncViewportHeight);
+      document.documentElement.style.removeProperty("--vvh");
+    };
+  }, []);
 
   useEffect(() => {
     if (!accountOpen) return;
@@ -316,9 +361,17 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   }
 
   const storedSelected = workspace.notes?.find((note) => note.id === selectedId);
-  const candidateDraft = isDirty ? draft : (storedSelected ?? draft);
+  const candidateDraft = isDirty
+    ? draft
+    : workspace.notes !== undefined && !workspace.isLoading
+      ? (storedSelected ?? null)
+      : (storedSelected ?? draft);
   // Trashed notes stay selectable so the editor can offer restore / delete forever.
   const activeDraft = candidateDraft;
+
+  useEffect(() => {
+    activeDraftRef.current = activeDraft;
+  }, [activeDraft]);
 
   const notesWithDraft = useMemo(() => {
     const notes = workspace.notes ?? [];
@@ -508,11 +561,12 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
     notesWithDraft.forEach((note) => {
       if (note.deletedAt !== null) return;
+      if (scope === "shared" ? !note.shared : Boolean(note.shared)) return;
       note.tags.forEach((tag) => totals.set(tag, (totals.get(tag) ?? 0) + 1));
     });
 
     return [...totals.entries()].sort(([left], [right]) => left.localeCompare(right));
-  }, [notesWithDraft]);
+  }, [notesWithDraft, scope]);
 
   async function persistDraft(candidate: Note, revision: number) {
     if (autosaveTimerRef.current !== null) {
@@ -526,7 +580,8 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
       });
       lastFlushedRevisionRef.current = revision;
 
-      if (draftRevision.current === revision && selectedId === saved.id) {
+      if (draftRevision.current === revision && selectedIdRef.current === saved.id) {
+        activeDraftRef.current = saved;
         setDraft(saved);
         setIsDirty(false);
       }
@@ -535,10 +590,6 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     }
   }
 
-  const activeDraftRef = useRef<Note | null>(activeDraft);
-  useEffect(() => {
-    activeDraftRef.current = activeDraft;
-  }, [activeDraft]);
   const lastFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const confirmingDeleteRef = useRef(false);
 
@@ -548,7 +599,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   });
 
   useEffect(() => {
-    if (!draft || !isDirty) {
+    if (!draft || !isDirty || settingPinOpen) {
       return;
     }
 
@@ -565,7 +616,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
         autosaveTimerRef.current = null;
       }
     };
-  }, [draft, isDirty]);
+  }, [draft, isDirty, settingPinOpen]);
 
   async function flushCurrentDraft(): Promise<void> {
     if (!activeDraft || !isDirty) return;
@@ -610,16 +661,16 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
     await flushCurrentDraft();
 
     try {
-      let note = await workspace.createNote();
-      // Inherit the active group/tag/workspace/pinned context so the new note
-      // stays visible in the current list rather than vanishing behind a filter.
-      const changes: Partial<Note> = {};
-      changes.folder = selectedFolder || note.folder?.trim() || DEFAULT_GROUP;
+      // Inherit the active group/tag/workspace/pinned context in a single write
+      // so the new note stays visible in the current list without double-upserting.
+      const changes: Partial<Note> = {
+        folder: selectedFolder || DEFAULT_GROUP,
+      };
       if (selectedWorkspace && selectedWorkspace !== "personal") {
         changes.workspaceId = selectedWorkspace;
       }
       if (selectedTag) {
-        changes.tags = normalizeTags([...note.tags, selectedTag]);
+        changes.tags = normalizeTags([selectedTag]);
       }
       if (scope === "pinned") {
         changes.isPinned = true;
@@ -631,10 +682,10 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
       if (query) setQuery("");
       if (calendarDay) setCalendarDay(null);
 
-      if (Object.keys(changes).length > 0) {
-        note = await workspace.saveNote({ ...note, ...changes });
-      }
+      const note = await workspace.createNote(changes);
       draftRevision.current += 1;
+      selectedIdRef.current = note.id;
+      activeDraftRef.current = note;
       setSelectedId(note.id);
       setDraft(note);
       setIsDirty(false);
@@ -645,11 +696,13 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   }
 
   function handleSelect(note: Note) {
-    if (note.id !== selectedId) {
-      flushCurrentDraft();
+    if (note.id !== selectedIdRef.current) {
+      void flushCurrentDraft();
       draftRevision.current += 1;
     }
 
+    selectedIdRef.current = note.id;
+    activeDraftRef.current = note;
     setSelectedId(note.id);
     setDraft(note);
     setIsDirty(false);
@@ -668,6 +721,7 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
   async function persistImmediate(candidate: Note) {
     draftRevision.current += 1;
     const revision = draftRevision.current;
+    activeDraftRef.current = candidate;
     setDraft(candidate);
     setIsDirty(true);
     await persistDraft(candidate, revision);
@@ -681,23 +735,30 @@ function NotesWorkspace({ userId, email, adapter, client, onSignOut, onSignIn, b
 
   async function handleDuplicate(decryptedBody?: string) {
     if (!activeDraft) return;
+    if (activeDraft.lockHash) {
+      const ok = window.confirm(
+        "Duplicate this locked note as an unlocked copy in Personal? You can lock the copy with a PIN afterward.",
+      );
+      if (!ok) return;
+    }
     await flushCurrentDraft();
 
     try {
-      const created = await workspace.createNote();
       const baseTitle = activeDraft.title.trim() || "Untitled note";
       const copyTitle = `${baseTitle} (Copy)`.slice(0, 500);
-      const saved = await workspace.saveNote({
-        ...created,
+      const saved = await workspace.createNote({
         title: copyTitle,
         body: decryptedBody !== undefined ? decryptedBody : activeDraft.body,
         tags: [...activeDraft.tags],
         folder: activeDraft.folder ?? DEFAULT_GROUP,
-        workspaceId: activeDraft.workspaceId ?? null,
+        workspaceId: activeDraft.lockHash ? null : (activeDraft.workspaceId ?? null),
         isPinned: activeDraft.isPinned,
         isArchived: false,
+        lockHash: null,
       });
       draftRevision.current += 1;
+      selectedIdRef.current = saved.id;
+      activeDraftRef.current = saved;
       setSelectedId(saved.id);
       setDraft(saved);
       setIsDirty(false);
@@ -784,15 +845,47 @@ async function handleDeleteForever() {
       // The workspace surfaces storage errors.
     }
   }
-  function handleScope(nextScope: NoteScope) {
-    flushCurrentDraft();
-    setScope(nextScope);
-    setSelectedTag(null);
+  async function handleLeaveSharedNote() {
+    if (!activeDraft || !activeDraft.shared) return;
+    if (!window.confirm("Remove this shared note from your account?")) return;
+    const targetId = activeDraft.id;
+    try {
+      if (client) {
+        const rpcRes = await client.rpc("leave_shared_note", { p_note_id: targetId });
+        if (rpcRes.error) {
+          const fallback = await client.from("note_grants").delete().eq("note_id", targetId);
+          if (fallback.error) throw fallback.error;
+        }
+      }
+      await workspace.leaveSharedLocal(targetId);
+      draftRevision.current += 1;
+      selectedIdRef.current = null;
+      activeDraftRef.current = null;
+      setDraft(null);
+      setSelectedId(null);
+      setIsDirty(false);
+      setMobilePane("list");
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+    }
+  }
+
+  function clearSelectionAfterNav() {
+    void flushCurrentDraft();
+    draftRevision.current += 1;
+    selectedIdRef.current = null;
+    activeDraftRef.current = null;
     setSelectedId(null);
     setDraft(null);
     setIsDirty(false);
     setMobilePane("list");
     setNavOpen(false);
+  }
+
+  function handleScope(nextScope: NoteScope) {
+    clearSelectionAfterNav();
+    setScope(nextScope);
+    setSelectedTag(null);
     void workspace.refreshView();
     // Filters from another view must not leak into the new scope (e.g. a
     // workspace chip sticking to Pinned/Trash and hiding everything).
@@ -808,19 +901,16 @@ async function handleDeleteForever() {
   function handleTagSelect(tag: string) {
     // Picking a tag leaves Trash/Pinned/Shared so the tag view isn't stacked on
     // a stale scope (which used to look like "nothing updates").
-    flushCurrentDraft();
-    setScope("all");
+    if (scope !== "shared") {
+      setScope("all");
+      setSelectedShareGroup(null);
+    }
+    clearSelectionAfterNav();
     setSelectedTag(tag || null);
     setSelectedWorkspace(null);
     setSelectedFolder(null);
     setFolderCleared(true);
-    setSelectedShareGroup(null);
     setCalendarDay(null);
-    setSelectedId(null);
-    setDraft(null);
-    setIsDirty(false);
-    setMobilePane("list");
-    setNavOpen(false);
     void workspace.refreshView();
   }
 
@@ -828,18 +918,13 @@ async function handleDeleteForever() {
     // Groups and workspaces are alternative views: selecting one clears the other
     // so the two filters never silently stack into an empty list. Selecting a
     // group also resets the scope so it works from Trash/Pinned/Shared too.
-    flushCurrentDraft();
+    clearSelectionAfterNav();
     setScope("all");
     setSelectedFolder(folder || null);
     setFolderCleared(!folder);
     setSelectedWorkspace(null);
     setSelectedShareGroup(null);
     setCalendarDay(null);
-    setSelectedId(null);
-    setDraft(null);
-    setIsDirty(false);
-    setMobilePane("list");
-    setNavOpen(false);
     void workspace.refreshView();
   }
 
@@ -848,7 +933,7 @@ async function handleDeleteForever() {
     // Pinned / Shared don't silently stack with the workspace filter), the group
     // filter, and the open note so the editor doesn't keep showing a note from
     // another view.
-    flushCurrentDraft();
+    clearSelectionAfterNav();
     setScope("all");
     setSelectedWorkspace(workspaceId);
     setSelectedFolder(null);
@@ -856,11 +941,6 @@ async function handleDeleteForever() {
     setSelectedShareGroup(null);
     setSelectedTag(null);
     setCalendarDay(null);
-    setSelectedId(null);
-    setDraft(null);
-    setIsDirty(false);
-    setMobilePane("list");
-    setNavOpen(false);
     void workspace.refreshView();
   }
 
@@ -1023,19 +1103,14 @@ async function handleDeleteForever() {
   }
 
   function handleShareGroupSelect(group: string) {
-    void flushCurrentDraft();
+    clearSelectionAfterNav();
     setSelectedShareGroup(group || null);
     setSelectedWorkspace(null);
     setSelectedFolder(null);
     setFolderCleared(true);
     setSelectedTag(null);
     setCalendarDay(null);
-    setSelectedId(null);
-    setDraft(null);
-    setIsDirty(false);
     if (scope !== "shared") setScope("shared");
-    setMobilePane("list");
-    setNavOpen(false);
   }
 
   async function handleAssignShareGroup(note: Note, group: string, autogroup: boolean) {
@@ -1071,9 +1146,29 @@ async function handleDeleteForever() {
         setImportError("That file could not be imported (supported: .json, .md, .txt).");
         return;
       }
+      const existingById = new Map((workspace.notes ?? []).map((n) => [n.id, n]));
+      const usedIds = new Set<string>();
       let count = 0;
       for (const note of imported) {
-        await workspace.saveNote({ ...note, userId, shared: false, sharedFor: null, ownerEmail: null });
+        const existing = existingById.get(note.id);
+        const crossUserCollision =
+          Boolean(userId && note.userId && note.userId !== userId) ||
+          Boolean(userId && existing?.userId && existing.userId !== userId) ||
+          Boolean(existing?.shared);
+        const id =
+          UUID_RE.test(note.id) && !crossUserCollision && !usedIds.has(note.id)
+            ? note.id
+            : globalThis.crypto.randomUUID();
+        usedIds.add(id);
+        await workspace.importNote({
+          ...note,
+          id,
+          userId,
+          workspaceId: null,
+          shared: false,
+          sharedFor: null,
+          ownerEmail: null,
+        });
         count += 1;
       }
       void workspace.retrySync();
@@ -1187,9 +1282,36 @@ async function handleDeleteForever() {
     }
   });
 
+  const handleAndroidBack = useEffectEvent((event: Event) => {
+    if (paletteOpen || accountOpen || membersDialog || wsMenu || navOpen) {
+      event.preventDefault();
+      setPaletteOpen(false);
+      setAccountOpen(false);
+      setMembersDialog(null);
+      setConfirmDeleteWs(false);
+      setWsMenu(null);
+      setNavOpen(false);
+      return;
+    }
+    if (document.querySelector('[role="dialog"], .modal-backdrop, .pin-backdrop, .sketch-modal, .voice-modal, .mobile-more-backdrop')) {
+      event.preventDefault();
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+      return;
+    }
+    if (mobilePane === "editor") {
+      event.preventDefault();
+      void flushCurrentDraft();
+      setMobilePane("list");
+    }
+  });
+
   useEffect(() => {
     window.addEventListener("keydown", handleShortcut);
-    return () => window.removeEventListener("keydown", handleShortcut);
+    window.addEventListener("tether:back", handleAndroidBack);
+    return () => {
+      window.removeEventListener("keydown", handleShortcut);
+      window.removeEventListener("tether:back", handleAndroidBack);
+    };
   }, []);
 
   async function handleSignOut() {
@@ -1198,9 +1320,31 @@ async function handleDeleteForever() {
     setIsSigningOut(true);
 
     try {
+      await Promise.race([
+        workspace.syncNow(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3500)),
+      ]);
       await onSignOut();
     } finally {
       setIsSigningOut(false);
+      setAccountOpen(false);
+    }
+  }
+
+  async function handleDeleteAccountClick() {
+    if (!onDeleteAccount) return;
+    const typed = window.prompt(
+      "Type DELETE to permanently delete your Tether Notes account and all synced cloud notes. This cannot be undone.",
+    );
+    if (typed !== "DELETE") return;
+    await flushCurrentDraft();
+    setIsDeletingAccount(true);
+    try {
+      await onDeleteAccount();
+    } catch (error) {
+      window.alert(error instanceof Error ? error.message : String(error));
+    } finally {
+      setIsDeletingAccount(false);
       setAccountOpen(false);
     }
   }
@@ -1819,15 +1963,28 @@ async function handleDeleteForever() {
                 </button>
                 {importError ? <p className="form-error" role="alert">{importError}</p> : null}
                 {onSignOut ? (
-                  <button
-                    type="button"
-                    className="signout-button"
-                    onClick={() => void handleSignOut()}
-                    disabled={isSigningOut}
-                  >
-                    <LogOut aria-hidden="true" />
-                    {isSigningOut ? "Signing out…" : "Sign out"}
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      className="signout-button"
+                      onClick={() => void handleSignOut()}
+                      disabled={isSigningOut || isDeletingAccount}
+                    >
+                      <LogOut aria-hidden="true" />
+                      {isSigningOut ? "Signing out…" : "Sign out"}
+                    </button>
+                    {onDeleteAccount ? (
+                      <button
+                        type="button"
+                        className="signout-button is-danger"
+                        onClick={() => void handleDeleteAccountClick()}
+                        disabled={isSigningOut || isDeletingAccount}
+                      >
+                        <Trash2 aria-hidden="true" />
+                        {isDeletingAccount ? "Deleting account…" : "Delete account…"}
+                      </button>
+                    ) : null}
+                  </>
                 ) : onSignIn ? (
                   <button
                     type="button"
@@ -1944,6 +2101,8 @@ async function handleDeleteForever() {
               hiddenOnMobile={mobilePane === "list"}
               focusMode={focusMode}
               onToggleFocusMode={() => setFocusMode((value) => !value)}
+              onPinModalOpenChange={setSettingPinOpen}
+              onLeaveSharedNote={() => void handleLeaveSharedNote()}
             />
         </div>
       </div>
@@ -2105,19 +2264,66 @@ function CloudWorkspace({
       adapter={adapter}
       client={client}
       onSignOut={async () => {
-        const { error } = await client.auth.signOut();
-        if (error) throw error;
-        // Privacy on shared machines: wipe this account's local cache, but only
-        // when nothing is pending sync (otherwise the next sign-in resumes it).
+        const currentUserId = session.user.id;
+        try {
+          const { error } = await client.auth.signOut();
+          if (error) {
+            await client.auth.signOut({ scope: "local" });
+          }
+        } catch {
+          await client.auth.signOut({ scope: "local" });
+        }
+        clearAiConfig();
+        clearPlainTextCache();
+        try {
+          globalThis.localStorage?.removeItem("tether-reminders-fired");
+        } catch {
+          // ignore storage errors
+        }
+        await clearBackupDirectory();
+
+        // Privacy on shared machines: wipe this account's local cache when nothing
+        // is pending sync, or if the user confirms discarding offline pending edits.
         const database = getNotesDatabase();
         if (database) {
           const repository = new NotesRepository(database);
-          const pending = await repository.listOutbox(session.user.id);
-          if (pending.length === 0) {
-            await repository.clearUserData(session.user.id);
-            await clearLocalDesktopBackups(session.user.id);
+          const pending = await repository.listOutbox(currentUserId);
+          const shouldWipe =
+            pending.length === 0 ||
+            window.confirm(
+              `${pending.length} offline note change(s) have not synced yet. Clear local device cache anyway?`,
+            );
+          if (shouldWipe) {
+            await repository.clearUserData(currentUserId);
+            await clearLocalDesktopBackups(currentUserId);
           }
         }
+      }}
+      onDeleteAccount={async () => {
+        const currentUserId = session.user.id;
+        const { error } = await client.rpc("delete_my_account");
+        if (error) {
+          throw new Error(
+            error.message.includes("delete_my_account")
+              ? "Account deletion migration is not yet active on Supabase. Apply the v0.5.4 SQL migration first."
+              : error.message,
+          );
+        }
+        clearAiConfig();
+        clearPlainTextCache();
+        try {
+          globalThis.localStorage?.removeItem("tether-reminders-fired");
+        } catch {
+          // ignore storage errors
+        }
+        await clearBackupDirectory();
+        const database = getNotesDatabase();
+        if (database) {
+          const repository = new NotesRepository(database);
+          await repository.clearUserData(currentUserId);
+        }
+        await clearLocalDesktopBackups(currentUserId);
+        await client.auth.signOut({ scope: "local" });
       }}
     />
   );

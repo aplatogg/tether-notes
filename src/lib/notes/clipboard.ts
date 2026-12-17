@@ -1,6 +1,9 @@
 import { isTauriDesktop } from "@/lib/notes/local-mirror";
 
 interface TauriInvokeGlobal {
+  __TAURI_INTERNALS__?: {
+    invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
+  };
   __TAURI__?: {
     core?: {
       invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown>;
@@ -19,7 +22,8 @@ function clearPendingBridgeTimer() {
 
 async function invokeDesktopClipboard(text: string, html?: string | null): Promise<boolean> {
   if (!isTauriDesktop()) return false;
-  const invoke = (window as unknown as TauriInvokeGlobal).__TAURI__?.core?.invoke;
+  const g = window as unknown as TauriInvokeGlobal;
+  const invoke = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
   if (typeof invoke !== "function") return false;
   try {
     await invoke("copy_to_clipboard", { text, html: html ?? null });
@@ -61,8 +65,25 @@ function isInsideCodeElement(node: Node | null): boolean {
   return false;
 }
 
+function isInsideLockedNote(node: Node | null): boolean {
+  let current: Node | null = node;
+  while (current) {
+    if (
+      current instanceof HTMLElement &&
+      current.dataset.lockedNote === "true"
+    ) {
+      return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
 function captureCurrentSelection(): { text: string; html: string | null } {
   const active = document.activeElement;
+  if (isInsideLockedNote(active)) {
+    return { text: "", html: null };
+  }
   if (
     active instanceof HTMLInputElement ||
     active instanceof HTMLTextAreaElement
@@ -83,6 +104,9 @@ function captureCurrentSelection(): { text: string; html: string | null } {
   }
 
   const range = selection.getRangeAt(0);
+  if (isInsideLockedNote(range.commonAncestorContainer)) {
+    return { text: "", html: null };
+  }
   const plainSelection = selection.toString();
 
   // Plain-text code selections should not drag rich HTML wrappers or UI copy buttons.
@@ -126,13 +150,44 @@ export function installDesktopClipboardBridge(): () => void {
     }, 45);
   };
 
+  const onExternalLinkClick = (event: MouseEvent) => {
+    if (event.defaultPrevented || event.button !== 0) return;
+    const target = event.target as HTMLElement | null;
+    const anchor = target?.closest("a[href]") as HTMLAnchorElement | null;
+    if (!anchor) return;
+    if (anchor.hasAttribute("data-note-link") || anchor.hasAttribute("data-pdf-download")) {
+      return;
+    }
+    const rawHref = anchor.getAttribute("href")?.trim() ?? "";
+    if (!rawHref || rawHref.startsWith("#") || rawHref.startsWith("data:") || rawHref.startsWith("blob:")) {
+      return;
+    }
+    try {
+      const resolved = new URL(anchor.href, window.location.href);
+      const isExternalHttp =
+        (resolved.protocol === "https:" || resolved.protocol === "http:") &&
+        resolved.origin !== window.location.origin;
+      const isMailto = resolved.protocol === "mailto:";
+      if (!isExternalHttp && !isMailto) return;
+      const g = window as unknown as TauriInvokeGlobal;
+      const invoke = g.__TAURI_INTERNALS__?.invoke ?? g.__TAURI__?.core?.invoke;
+      if (typeof invoke !== "function") return;
+      event.preventDefault();
+      void invoke("open_external", { url: resolved.toString() });
+    } catch {
+      // ignore malformed URLs
+    }
+  };
+
   // Capture phase ensures selection is read before cut mutates the DOM.
   document.addEventListener("copy", onCopyOrCut, true);
   document.addEventListener("cut", onCopyOrCut, true);
+  document.addEventListener("click", onExternalLinkClick);
 
   return () => {
     clearPendingBridgeTimer();
     document.removeEventListener("copy", onCopyOrCut, true);
     document.removeEventListener("cut", onCopyOrCut, true);
+    document.removeEventListener("click", onExternalLinkClick);
   };
 }

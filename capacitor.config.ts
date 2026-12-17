@@ -8,6 +8,14 @@ const config: CapacitorConfig = {
     androidScheme: "https",
     hostname: "app.tethernotes.local",
   },
+  android: {
+    webContentsDebuggingEnabled: false,
+  },
+  plugins: {
+    SystemBars: {
+      insetsHandling: "css",
+    },
+  },
 };
 
 export default config;

@@ -50,6 +50,7 @@ export function NoteBody({ body, onToggleChecklist }: NoteBodyProps) {
 
     function handleHtmlClick(event: React.MouseEvent<HTMLDivElement>) {
       const target = event.target as HTMLElement | null;
+      if (target?.closest("a, audio, button, video")) return;
       const item = target?.closest('li[data-type="taskItem"]');
       if (!item || !event.currentTarget.contains(item)) return;
       const allItems = Array.from(
@@ -63,7 +64,15 @@ export function NoteBody({ body, onToggleChecklist }: NoteBodyProps) {
       if (!targetLi) return;
       const nextChecked = targetLi.getAttribute("data-checked") !== "true";
       targetLi.setAttribute("data-checked", nextChecked ? "true" : "false");
-      setHtmlState(doc.body.innerHTML);
+      const checkbox = targetLi.querySelector('input[type="checkbox"]');
+      if (checkbox) {
+        if (nextChecked) {
+          checkbox.setAttribute("checked", "checked");
+        } else {
+          checkbox.removeAttribute("checked");
+        }
+      }
+      setHtmlState(sanitizeHtml(doc.body.innerHTML));
       onToggleChecklist?.(itemIndex);
     }
 

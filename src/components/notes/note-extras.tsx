@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import type { SupabaseClient } from "@supabase/supabase-js";
 import {
   Bell,
@@ -43,6 +43,7 @@ export function ReminderControl({
   onChange: (changes: Partial<Note>) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const inputId = useId();
   const wrapRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLInputElement>(null);
   const value = note.reminderAt ? toLocalInput(note.reminderAt) : "";
@@ -94,11 +95,11 @@ export function ReminderControl({
       </button>
       {open && !readOnly ? (
         <div className="reminder-popover" role="dialog" aria-label="Reminder">
-          <label htmlFor="reminder-at">Remind me at</label>
+          <label htmlFor={inputId}>Remind me at</label>
           <input
             ref={inputRef}
             key={note.id}
-            id="reminder-at"
+            id={inputId}
             type="datetime-local"
             defaultValue={value}
             onChange={(event) => {
@@ -350,10 +351,12 @@ export function AttachmentsPanel({
   const recorderRef = useRef<MediaRecorder | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
   const chunksRef = useRef<Blob[]>([]);
+  const startingMicRef = useRef(false);
   const activeNoteIdRef = useRef(note.id);
 
   useEffect(() => {
     activeNoteIdRef.current = note.id;
+    startingMicRef.current = false;
     queueMicrotask(() => {
       setAttachments([]);
       setUrls({});
@@ -402,7 +405,13 @@ export function AttachmentsPanel({
       await Promise.all(
         attachments.map(async (row) => {
           try {
-            next[row.id] = await attachmentUrl(client, row.path);
+            const inlineMedia = isAudioMime(row.mime) || isImageMime(row.mime);
+            next[row.id] = await attachmentUrl(
+              client,
+              row.path,
+              3600,
+              inlineMedia ? undefined : { download: row.name || true },
+            );
           } catch {
             // Leave the row without a URL; the Open link retries on demand.
           }
@@ -428,6 +437,7 @@ export function AttachmentsPanel({
         }
       }
     } catch (cause) {
+      startingMicRef.current = false;
       if (activeNoteIdRef.current === targetNoteId) {
         setError(cause instanceof Error ? cause.message : String(cause));
       }
@@ -445,10 +455,13 @@ export function AttachmentsPanel({
       recorderRef.current?.stop();
       return;
     }
+    if (startingMicRef.current) return;
 
     const targetNoteId = note.id;
+    startingMicRef.current = true;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      startingMicRef.current = false;
       if (activeNoteIdRef.current !== targetNoteId) {
         stream.getTracks().forEach((track) => track.stop());
         return;
@@ -497,6 +510,7 @@ export function AttachmentsPanel({
       recorder.start();
       setRecording(true);
     } catch (cause) {
+      startingMicRef.current = false;
       if (activeNoteIdRef.current === targetNoteId) {
         setError(cause instanceof Error ? cause.message : String(cause));
       }
@@ -573,7 +587,15 @@ export function AttachmentsPanel({
                 <span className="attachment-name" title={attachment.name}>{attachment.name}</span>
                 <span className="num">{formatBytes(attachment.sizeBytes)}</span>
                 {url ? (
-                  <a href={url} download={attachment.name} className="mini-action">Open</a>
+                  <a
+                    href={url}
+                    download={attachment.name}
+                    target="_blank"
+                    rel="noopener noreferrer"
+                    className="mini-action"
+                  >
+                    Open
+                  </a>
                 ) : null}
                 {!readOnly &&
                 (!attachment.userId ||
@@ -642,7 +664,10 @@ export function AiSummaryPanel({
     setBusy(true);
     setError(null);
     try {
-      const summary = await summarizeText(config, notePlainText(note));
+      const summary = await summarizeText(
+        config,
+        notePlainText(note, { skipCache: Boolean(note.lockHash) }),
+      );
       if (seq === summarySeqRef.current && activeNoteIdRef.current === targetNoteId) {
         setResult(summary);
       }

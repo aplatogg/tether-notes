@@ -86,13 +86,18 @@ export async function getSavedBackupDirectoryHandle(): Promise<DirectoryHandleLi
   const db = await openHandleDb();
   if (!db) return null;
   return new Promise((resolve) => {
+    const finish = (val: DirectoryHandleLike | null) => {
+      try { db.close(); } catch {}
+      resolve(val);
+    };
     try {
       const tx = db.transaction(MIRROR_STORE_NAME, "readonly");
       const req = tx.objectStore(MIRROR_STORE_NAME).get(MIRROR_KEY);
-      req.onsuccess = () => resolve((req.result as DirectoryHandleLike | undefined) ?? null);
-      req.onerror = () => resolve(null);
+      req.onsuccess = () => finish((req.result as DirectoryHandleLike | undefined) ?? null);
+      req.onerror = () => finish(null);
+      tx.onabort = () => finish(null);
     } catch {
-      resolve(null);
+      finish(null);
     }
   });
 }
@@ -101,6 +106,10 @@ async function saveBackupDirectoryHandle(handle: DirectoryHandleLike | null): Pr
   const db = await openHandleDb();
   if (!db) return;
   await new Promise<void>((resolve) => {
+    const finish = () => {
+      try { db.close(); } catch {}
+      resolve();
+    };
     try {
       const tx = db.transaction(MIRROR_STORE_NAME, "readwrite");
       const store = tx.objectStore(MIRROR_STORE_NAME);
@@ -109,10 +118,11 @@ async function saveBackupDirectoryHandle(handle: DirectoryHandleLike | null): Pr
       } else {
         store.delete(MIRROR_KEY);
       }
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => resolve();
+      tx.oncomplete = finish;
+      tx.onerror = finish;
+      tx.onabort = finish;
     } catch {
-      resolve();
+      finish();
     }
   });
 }

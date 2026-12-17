@@ -96,6 +96,27 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
     };
   }
 
+  function drawSegment(
+    from: { x: number; y: number },
+    to: { x: number; y: number },
+    stroke: Stroke,
+  ) {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.save();
+    ctx.lineCap = "round";
+    ctx.lineJoin = "round";
+    ctx.strokeStyle = stroke.eraser ? "#ffffff" : stroke.color;
+    ctx.lineWidth = stroke.eraser ? stroke.size * 3 : stroke.size;
+    ctx.beginPath();
+    ctx.moveTo(from.x, from.y);
+    ctx.lineTo(to.x === from.x && to.y === from.y ? to.x + 0.01 : to.x, to.y);
+    ctx.stroke();
+    ctx.restore();
+  }
+
   function handlePointerDown(event: React.PointerEvent<HTMLCanvasElement>) {
     if (event.pointerType === "mouse" && event.button !== 0) return;
     if (activePointerIdRef.current !== null) return;
@@ -106,15 +127,17 @@ export function SketchModal({ open, onClose, onInsert }: SketchModalProps) {
     activeStrokeRef.current = stroke;
     strokesRef.current.push(stroke);
     setHasStrokes(true);
-    redrawAll();
+    drawSegment(pt, pt, stroke);
   }
 
   function handlePointerMove(event: React.PointerEvent<HTMLCanvasElement>) {
     if (activePointerIdRef.current !== event.pointerId) return;
     const stroke = activeStrokeRef.current;
     if (!stroke) return;
-    stroke.points.push(pointFromEvent(event));
-    redrawAll();
+    const prev = stroke.points[stroke.points.length - 1] ?? pointFromEvent(event);
+    const next = pointFromEvent(event);
+    stroke.points.push(next);
+    drawSegment(prev, next, stroke);
   }
 
   function handlePointerUp(event: React.PointerEvent<HTMLCanvasElement>) {

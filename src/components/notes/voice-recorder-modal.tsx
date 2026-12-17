@@ -25,6 +25,7 @@ interface SpeechRecLike {
   onresult: ((ev: { results: ArrayLike<{ 0: { transcript: string } }> }) => void) | null;
   start: () => void;
   stop: () => void;
+  abort?: () => void;
 }
 
 function pickAudioMime(): string {
@@ -47,6 +48,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   const [audioUrl, setAudioUrl] = useState<string | null>(null);
   const [audioMime, setAudioMime] = useState("audio/webm");
   const [transcript, setTranscript] = useState("");
+  const [enableLiveTranscript, setEnableLiveTranscript] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
   const recorderRef = useRef<MediaRecorder | null>(null);
@@ -54,6 +56,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   const chunksRef = useRef<Blob[]>([]);
   const timerRef = useRef<number | null>(null);
   const speechRef = useRef<SpeechRecLike | null>(null);
+  const startingRef = useRef(false);
   const openRef = useRef(open);
   const sessionIdRef = useRef(0);
   const onCloseRef = useRef(onClose);
@@ -63,19 +66,35 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   }, [onClose]);
 
   function stopTracks() {
+    startingRef.current = false;
     if (timerRef.current !== null) {
       window.clearInterval(timerRef.current);
       timerRef.current = null;
     }
-    try {
-      speechRef.current?.stop();
-    } catch {
-      // ignore
+    if (speechRef.current) {
+      speechRef.current.onresult = null;
+      try {
+        if (typeof speechRef.current.abort === "function") {
+          speechRef.current.abort();
+        } else {
+          speechRef.current.stop();
+        }
+      } catch {
+        // ignore
+      }
+      speechRef.current = null;
     }
-    speechRef.current = null;
     if (recorderRef.current) {
-      recorderRef.current.ondataavailable = null;
-      recorderRef.current.onstop = null;
+      const rec = recorderRef.current;
+      rec.ondataavailable = null;
+      rec.onstop = null;
+      if (rec.state !== "inactive") {
+        try {
+          rec.stop();
+        } catch {
+          // ignore
+        }
+      }
       recorderRef.current = null;
     }
     if (streamRef.current) {
@@ -115,6 +134,7 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
   if (!open) return null;
 
   async function startRecording() {
+    if (startingRef.current || recording) return;
     setError(null);
     setAudioUrl(null);
     setTranscript("");
@@ -125,9 +145,11 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
       return;
     }
 
+    startingRef.current = true;
     const sessionId = sessionIdRef.current;
     try {
       const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      startingRef.current = false;
       if (!openRef.current || sessionIdRef.current !== sessionId) {
         for (const track of stream.getTracks()) track.stop();
         return;
@@ -168,32 +190,35 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
         setSeconds((prev) => prev + 1);
       }, 1000);
 
-      // Optional live browser speech-to-text preview
-      const w = window as unknown as {
-        SpeechRecognition?: new () => SpeechRecLike;
-        webkitSpeechRecognition?: new () => SpeechRecLike;
-      };
-      const Rec = w.SpeechRecognition ?? w.webkitSpeechRecognition;
-      if (Rec) {
-        try {
-          const rec = new Rec();
-          rec.continuous = true;
-          rec.interimResults = true;
-          rec.lang = navigator.language || "id-ID";
-          rec.onresult = (ev) => {
-            const parts: string[] = [];
-            for (let i = 0; i < ev.results.length; i += 1) {
-              parts.push(ev.results[i][0].transcript);
-            }
-            setTranscript(parts.join(" ").trim());
-          };
-          rec.start();
-          speechRef.current = rec;
-        } catch {
-          // SpeechRecognition optional
+      // Opt-in live browser speech-to-text preview (off by default for privacy)
+      if (enableLiveTranscript) {
+        const w = window as unknown as {
+          SpeechRecognition?: new () => SpeechRecLike;
+          webkitSpeechRecognition?: new () => SpeechRecLike;
+        };
+        const Rec = w.SpeechRecognition ?? w.webkitSpeechRecognition;
+        if (Rec) {
+          try {
+            const rec = new Rec();
+            rec.continuous = true;
+            rec.interimResults = true;
+            rec.lang = navigator.language || "id-ID";
+            rec.onresult = (ev) => {
+              const parts: string[] = [];
+              for (let i = 0; i < ev.results.length; i += 1) {
+                parts.push(ev.results[i][0].transcript);
+              }
+              setTranscript(parts.join(" ").trim());
+            };
+            rec.start();
+            speechRef.current = rec;
+          } catch {
+            // SpeechRecognition optional
+          }
         }
       }
     } catch {
+      startingRef.current = false;
       stopTracks();
       setError("Microphone permission denied or unavailable.");
     }
@@ -239,9 +264,19 @@ export function VoiceRecorderModal({ open, onClose, onInsert }: VoiceRecorderMod
           </div>
 
           {!recording ? (
-            <button type="button" className="primary-button voice-record-btn" onClick={startRecording}>
-              <Mic aria-hidden="true" /> {audioUrl ? "Record Again" : "Start Recording"}
-            </button>
+            <>
+              <button type="button" className="primary-button voice-record-btn" onClick={startRecording}>
+                <Mic aria-hidden="true" /> {audioUrl ? "Record Again" : "Start Recording"}
+              </button>
+              <label className="voice-transcript-optin">
+                <input
+                  type="checkbox"
+                  checked={enableLiveTranscript}
+                  onChange={(event) => setEnableLiveTranscript(event.target.checked)}
+                />
+                <span>Live transcript preview (uses browser speech service)</span>
+              </label>
+            </>
           ) : (
             <button type="button" className="danger-button voice-record-btn" onClick={stopRecording}>
               <Square aria-hidden="true" /> Stop

@@ -49,7 +49,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
     () => (client ? createSupabaseSyncAdapter(client) : null),
     [client],
   );
-  const workspace = useNotesWorkspace(userId, adapter);
+  const workspace = useNotesWorkspace(userId, adapter, { enableMirror: false });
   const [text, setText] = useState("");
   const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
@@ -86,9 +86,9 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
     setSaveError(null);
     try {
       const [firstLine, ...rest] = value.split(/\r?\n/);
-      const title = firstLine.slice(0, 120);
+      const title = firstLine.slice(0, 500);
       const restBody = rest.join("\n").trim();
-      const body = restBody || (firstLine.length > 120 ? firstLine : "");
+      const body = restBody || (firstLine.length > 500 ? firstLine : "");
 
       if (targetId) {
         const existing = workspace.notes?.find((note) => note.id === targetId);
@@ -103,8 +103,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
         }
         await workspace.saveNote({ ...existing, title, body });
       } else {
-        const draft = await workspace.createNote();
-        await workspace.saveNote({ ...draft, title, body, folder: DEFAULT_GROUP });
+        await workspace.createNote({ title, body, folder: DEFAULT_GROUP });
       }
 
       setText("");

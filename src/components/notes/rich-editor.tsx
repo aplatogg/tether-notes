@@ -69,7 +69,16 @@ import {
   Underline as UnderlineIcon,
   Undo2,
 } from "lucide-react";
-import { countWords, isSafeAudioSrc, isSafePdfHref, markdownToHtml } from "@/lib/notes/rich";
+import {
+  countWords,
+  isSafeAudioSrc,
+  isSafeHref,
+  isSafeImgSrc,
+  isSafePdfHref,
+  markdownToHtml,
+  sanitizeHtml,
+  sanitizePdfDownloadName,
+} from "@/lib/notes/rich";
 import { copyTextToClipboard } from "@/lib/notes/clipboard";
 import { SketchModal } from "@/components/notes/sketch-modal";
 import { VoiceRecorderModal, type VoiceNotePayload } from "@/components/notes/voice-recorder-modal";
@@ -198,9 +207,10 @@ const PdfCardBlock = Node.create({
     const rawSrc = String(HTMLAttributes.src ?? "");
     const src = isSafePdfHref(rawSrc) ? rawSrc : "";
     const name = String(HTMLAttributes.name ?? "document.pdf");
+    const safeDownloadName = sanitizePdfDownloadName(name);
     const size = String(HTMLAttributes.size ?? "");
     const linkAttrs: Record<string, string> = {
-      download: name,
+      download: safeDownloadName,
       "data-pdf-download": "true",
       rel: "noopener noreferrer",
     };
@@ -796,7 +806,7 @@ function Toolbar({
       editor.chain().focus().extendMarkRange("link").unsetLink().run();
       return;
     }
-    if (/^[/\\]{2}/.test(trimmed)) return;
+    if (!isSafeHref(trimmed)) return;
     editor.chain().focus().extendMarkRange("link").setLink({ href: trimmed }).run();
   }
 
@@ -936,6 +946,18 @@ const NoteAwareLink = Link.extend({
   },
 });
 
+const SafeImage = Image.extend({
+  renderHTML({ HTMLAttributes }) {
+    const rawSrc = String(HTMLAttributes.src ?? "");
+    if (!isSafeImgSrc(rawSrc)) {
+      const rest = { ...HTMLAttributes };
+      delete rest.src;
+      return ["img", mergeAttributes(this.options.HTMLAttributes, rest)];
+    }
+    return ["img", mergeAttributes(this.options.HTMLAttributes, HTMLAttributes)];
+  },
+});
+
 export function RichEditor({
   value,
   readOnly = false,
@@ -960,13 +982,27 @@ export function RichEditor({
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const scrollWrapRef = useRef<HTMLDivElement>(null);
   const onOpenNoteByIdRef = useRef(onOpenNoteById);
+  const lastEmittedHtmlRef = useRef<string | null>(null);
+  const pendingExternalValueRef = useRef<string | null>(null);
+  const hasLocalEditWhileFocusedRef = useRef(false);
 
   useEffect(() => {
     onOpenNoteByIdRef.current = onOpenNoteById;
   }, [onOpenNoteById]);
 
+  useEffect(() => {
+    lastEmittedHtmlRef.current = null;
+    pendingExternalValueRef.current = null;
+    hasLocalEditWhileFocusedRef.current = false;
+  }, [currentNoteId]);
+
   function updateBubblePosition(instance: Editor) {
-    if (readOnly || instance.state.selection.empty || !instance.isFocused) {
+    if (
+      readOnly ||
+      instance.state.selection.empty ||
+      !instance.isFocused ||
+      (typeof window !== "undefined" && window.matchMedia?.("(pointer: coarse)").matches)
+    ) {
       setBubblePos(null);
       return;
     }
@@ -1010,11 +1046,16 @@ export function RichEditor({
       WordLikeMarks,
       TabKeymap,
       Underline,
-      NoteAwareLink.configure({ openOnClick: false, autolink: true, linkOnPaste: false }),
+      NoteAwareLink.configure({
+        openOnClick: false,
+        autolink: true,
+        linkOnPaste: false,
+        isAllowedUri: (url) => isSafeHref(url),
+      }),
       TaskList,
       TaskItem.configure({ nested: true }),
       SafeHighlight.configure({ multicolor: true }),
-      Image.configure({ inline: false, allowBase64: true }),
+      SafeImage.configure({ inline: false, allowBase64: true }),
       Table.configure({ resizable: false }),
       TableRow,
       TableHeader,
@@ -1025,6 +1066,7 @@ export function RichEditor({
     editable: !readOnly,
     editorProps: {
       attributes: { class: "rich-content", spellcheck: "true" },
+      transformPastedHTML: (html) => sanitizeHtml(html),
       handleClick: (_view, _pos, event): boolean => {
         const anchor = (event.target as HTMLElement | null)?.closest("a[data-note-link]") as HTMLAnchorElement | null;
         if (!anchor) return false;
@@ -1057,7 +1099,10 @@ export function RichEditor({
       },
     },
     onUpdate: ({ editor: instance }) => {
-      onChange(instance.getHTML());
+      const html = instance.getHTML();
+      lastEmittedHtmlRef.current = html;
+      hasLocalEditWhileFocusedRef.current = true;
+      onChange(html);
       const match = detectSlashMatch(instance);
       setSlashMatch(match);
       setSlashIndex(0);
@@ -1073,7 +1118,15 @@ export function RichEditor({
       setNoteLinkMatch(nlMatch);
       updateBubblePosition(instance);
     },
-    onBlur: () => {
+    onBlur: ({ editor: instance }) => {
+      const hadLocalEdit = hasLocalEditWhileFocusedRef.current;
+      hasLocalEditWhileFocusedRef.current = false;
+      const pendingExternal = pendingExternalValueRef.current;
+      pendingExternalValueRef.current = null;
+      if (!hadLocalEdit && pendingExternal && pendingExternal !== instance.getHTML()) {
+        instance.commands.setContent(pendingExternal, { emitUpdate: false });
+        lastEmittedHtmlRef.current = instance.getHTML();
+      }
       window.setTimeout(() => {
         setSlashMatch(null);
         setNoteLinkMatch(null);
@@ -1270,13 +1323,26 @@ export function RichEditor({
   }, [editor, readOnly]);
 
   // Remote updates (Realtime from another device) refresh the document only while
-  // this editor is unfocused, so typing never loses the caret.
+  // this editor is unfocused, and skip updates that echo our own last emitted HTML
+  // so ProseMirror's Undo/Redo history is never wiped on blur.
   useEffect(() => {
-    if (!editor || editor.isFocused) return;
-    const incoming = markdownToHtml(value);
-    if (incoming !== editor.getHTML()) {
-      editor.commands.setContent(incoming, { emitUpdate: false });
+    if (!editor) return;
+    if (value === lastEmittedHtmlRef.current) {
+      pendingExternalValueRef.current = null;
+      return;
     }
+    const incoming = markdownToHtml(value);
+    if (incoming === lastEmittedHtmlRef.current || incoming === editor.getHTML()) {
+      pendingExternalValueRef.current = null;
+      return;
+    }
+    if (editor.isFocused) {
+      pendingExternalValueRef.current = incoming;
+      return;
+    }
+    pendingExternalValueRef.current = null;
+    editor.commands.setContent(incoming, { emitUpdate: false });
+    lastEmittedHtmlRef.current = editor.getHTML();
   }, [editor, value]);
 
   if (!editor) {

@@ -25,10 +25,16 @@ function messageFrom(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+export interface UseNotesWorkspaceOptions {
+  enableMirror?: boolean;
+}
+
 export function useNotesWorkspace(
   userId: string | null,
   adapter: SyncAdapter | null,
+  options: UseNotesWorkspaceOptions = {},
 ) {
+  const { enableMirror = true } = options;
   const [repository, setRepository] = useState<NotesRepository | null>(null);
   const [storageError, setStorageError] = useState<string | null>(null);
   const [syncState, setSyncState] =
@@ -138,7 +144,7 @@ export function useNotesWorkspace(
   // Automatic local disk mirror on Windows Desktop (Tauri -> C:\ AppLocalData)
   // and Chromium browsers (Chrome/Edge -> user-selected local backup directory).
   useEffect(() => {
-    if (!notes || notes.length === 0 || typeof window === "undefined") {
+    if (!enableMirror || !notes || notes.length === 0 || typeof window === "undefined") {
       return;
     }
     const timer = window.setTimeout(() => {
@@ -146,7 +152,7 @@ export function useNotesWorkspace(
     }, 1500);
 
     return () => window.clearTimeout(timer);
-  }, [notes, userId]);
+  }, [enableMirror, notes, userId]);
 
   const pending = useLiveQuery(async () => {
     if (!repository) {
@@ -222,10 +228,27 @@ export function useNotesWorkspace(
     }
   }
 
-  async function createNote(): Promise<Note> {
-    const draft = createDraftNote({ userId });
+  async function createNote(initial?: Partial<Note>): Promise<Note> {
+    const base = createDraftNote({ userId });
+    const draft: Note = initial
+      ? {
+          ...base,
+          ...initial,
+          id: initial.id ?? base.id,
+          userId,
+        }
+      : base;
     const saved = await withRepository((activeRepository) =>
       activeRepository.localUpsert(draft, userId),
+    );
+    applyLocalPatch(saved);
+    void engineRef.current?.sync();
+    return saved;
+  }
+
+  async function importNote(note: Note): Promise<Note> {
+    const saved = await withRepository((activeRepository) =>
+      activeRepository.localImport(note, userId),
     );
     applyLocalPatch(saved);
     void engineRef.current?.sync();
@@ -280,14 +303,23 @@ async function saveNote(note: Note): Promise<Note> {
     return saved;
   }
 
-async function deleteForever(noteId: string): Promise<void> {
+  async function deleteForever(noteId: string): Promise<void> {
     await withRepository(async (activeRepository) => {
       if (adapter?.purge) {
         await adapter.purge(noteId);
       }
       await activeRepository.hardDelete(noteId);
     });
+    engineRef.current?.evictLocal(noteId);
     // Nothing to re-pull for: the row is gone server-side and locally.
+    applyLocalRemove(noteId);
+  }
+
+  async function leaveSharedLocal(noteId: string): Promise<void> {
+    await withRepository(async (activeRepository) => {
+      await activeRepository.hardDelete(noteId);
+    });
+    engineRef.current?.evictLocal(noteId);
     applyLocalRemove(noteId);
   }
 
@@ -303,6 +335,7 @@ async function deleteForever(noteId: string): Promise<void> {
       try {
         if (adapter?.purge) await adapter.purge(note.id);
         await repository.hardDelete(note.id);
+        engineRef.current?.evictLocal(note.id);
         applyLocalRemove(note.id);
         removed += 1;
       } catch {
@@ -329,12 +362,15 @@ async function deleteForever(noteId: string): Promise<void> {
         ? { phase: "local-only", pending, attempt: 0 } satisfies SyncEngineState
         : syncState,
     createNote,
+    importNote,
     saveNote,
     deleteNote,
     restoreNote,
     setShareGroup,
     deleteForever,
+    leaveSharedLocal,
     purgeExpiredTrash,
+    syncNow: () => engineRef.current?.sync() ?? Promise.resolve(),
     retrySync: () => {
       const engine = engineRef.current;
       if (!engine) return Promise.resolve();

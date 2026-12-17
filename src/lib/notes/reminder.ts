@@ -10,6 +10,7 @@ export function reminderKey(note: Pick<Note, "id" | "reminderAt">): string | nul
 export function dueReminders(notes: readonly Note[], now: Date, fired: ReadonlySet<string>): Note[] {
   const time = now.getTime();
   return notes.filter((note) => {
+    if (note.shared) return false;
     const key = reminderKey(note);
     if (!key || note.deletedAt !== null) return false;
     if (fired.has(key)) return false;

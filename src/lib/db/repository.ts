@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { sortNotes } from "../notes/model";
+import { compareIsoTimestamps, sortNotes } from "../notes/model";
 import type { Note } from "../notes/types";
 import {
   fromStoredNote,
@@ -78,6 +78,14 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function advanceIfBehind(nowIso: string, previousIso?: string | null): string {
+  if (!previousIso) return nowIso;
+  if (compareIsoTimestamps(nowIso, previousIso) >= 0) return nowIso;
+  const prevMs = Date.parse(previousIso);
+  if (Number.isNaN(prevMs)) return nowIso;
+  return new Date(prevMs + 1).toISOString();
+}
+
 export class NotesRepository {
   private readonly now: () => string;
   private readonly createOperationId: () => string;
@@ -154,6 +162,7 @@ export class NotesRepository {
         await this.assertNotShared(input.id);
         const existingNote = await this.database.notes.get(input.id);
         const existingMutation = await this.database.outbox.get(input.id);
+        const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
         const saved = parseNote({
           ...withoutSyncError(input),
           ...(actorUserId != null && input.userId !== actorUserId
@@ -161,7 +170,7 @@ export class NotesRepository {
             : {}),
           createdAt: existingNote?.createdAt ?? input.createdAt,
           deletedAt: null,
-          updatedAt: timestamp,
+          updatedAt: nextUpdatedAt,
           syncStatus: "pending",
         });
         const mutation: OutboxMutation = {
@@ -171,13 +180,56 @@ export class NotesRepository {
           payload: saved,
           operationId,
           attempts: 0,
-          createdAt: existingMutation?.createdAt ?? timestamp,
-          updatedAt: timestamp,
+          createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
+          updatedAt: nextUpdatedAt,
         };
 
         await this.database.notes.put(toStoredNote(saved));
         await this.database.outbox.put(mutation);
 
+        return saved;
+      },
+    );
+  }
+
+  /** Imports a note while preserving `deletedAt` so trashed notes stay in Trash. */
+  async localImport(value: Note, actorUserId?: string | null): Promise<Note> {
+    const input = parseNote(value);
+    const timestamp = timestampSchema.parse(this.now());
+    const operationId = z.string().min(1).parse(this.createOperationId());
+
+    return this.database.transaction(
+      "rw",
+      this.database.notes,
+      this.database.outbox,
+      async () => {
+        await this.assertNotShared(input.id);
+        const existingNote = await this.database.notes.get(input.id);
+        const existingMutation = await this.database.outbox.get(input.id);
+        const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
+        const saved = parseNote({
+          ...withoutSyncError(input),
+          ...(actorUserId != null && input.userId !== actorUserId
+            ? { sharedFor: actorUserId }
+            : {}),
+          createdAt: existingNote?.createdAt ?? input.createdAt,
+          deletedAt: input.deletedAt ?? null,
+          updatedAt: nextUpdatedAt,
+          syncStatus: "pending",
+        });
+        const mutation: OutboxMutation = {
+          noteId: saved.id,
+          userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
+          kind: saved.deletedAt ? "delete" : "upsert",
+          payload: saved,
+          operationId,
+          attempts: 0,
+          createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
+          updatedAt: nextUpdatedAt,
+        };
+
+        await this.database.notes.put(toStoredNote(saved));
+        await this.database.outbox.put(mutation);
         return saved;
       },
     );
@@ -202,13 +254,14 @@ export class NotesRepository {
 
         const existingMutation = await this.database.outbox.get(id);
         const base = withoutSyncError(parseNote(fromStoredNote(existingNote)));
+        const nextUpdatedAt = advanceIfBehind(timestamp, existingNote.updatedAt);
         const saved = parseNote({
           ...base,
           ...(actorUserId != null && base.userId !== actorUserId
             ? { sharedFor: actorUserId }
             : {}),
-          deletedAt: timestamp,
-          updatedAt: timestamp,
+          deletedAt: nextUpdatedAt,
+          updatedAt: nextUpdatedAt,
           syncStatus: "pending",
         });
         const mutation: OutboxMutation = {
@@ -218,8 +271,8 @@ export class NotesRepository {
           payload: saved,
           operationId,
           attempts: 0,
-          createdAt: existingMutation?.createdAt ?? timestamp,
-          updatedAt: timestamp,
+          createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
+          updatedAt: nextUpdatedAt,
         };
 
         await this.database.notes.put(toStoredNote(saved));
@@ -306,10 +359,8 @@ export class NotesRepository {
         if (stored) {
           const local = parseNote(fromStoredNote(stored));
 
-          // Strictly older remote state is ignored. Equal timestamps are still
-          // applied so recipient-side share metadata (ownerEmail, shareGroup)
-          // refreshes even when the note content did not change.
-          if (Date.parse(remote.updatedAt) < Date.parse(local.updatedAt)) {
+          // Strictly older remote state is ignored (full microsecond comparison).
+          if (compareIsoTimestamps(remote.updatedAt, local.updatedAt) < 0) {
             return "ignored-older";
           }
         }
@@ -404,13 +455,14 @@ export class NotesRepository {
 
         const existingMutation = await this.database.outbox.get(id);
         const base = withoutSyncError(parseNote(fromStoredNote(existing)));
+        const nextUpdatedAt = advanceIfBehind(timestamp, existing.updatedAt);
         const restored = parseNote({
           ...base,
           ...(actorUserId != null && base.userId !== actorUserId
             ? { sharedFor: actorUserId }
             : {}),
           deletedAt: null,
-          updatedAt: timestamp,
+          updatedAt: nextUpdatedAt,
           syncStatus: "pending",
         });
         const mutation: OutboxMutation = {
@@ -420,8 +472,8 @@ export class NotesRepository {
           payload: restored,
           operationId,
           attempts: 0,
-          createdAt: existingMutation?.createdAt ?? timestamp,
-          updatedAt: timestamp,
+          createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
+          updatedAt: nextUpdatedAt,
         };
 
         await this.database.notes.put(toStoredNote(restored));
@@ -548,7 +600,17 @@ export class NotesRepository {
     const ownerKey = ownerKeyFor(ownerId);
 
     return this.database.transaction("rw", this.database.notes, this.database.outbox, async () => {
-      const pendingIds = new Set((await this.database.outbox.toArray()).map((m) => m.noteId));
+      const pendingIds = new Set(
+        (await this.database.outbox.toArray())
+          .filter(
+            (m) =>
+              m.userId === ownerId ||
+              m.userId === WORKSPACE_MUTATION_OWNER ||
+              m.payload.userId === ownerId ||
+              m.payload.sharedFor === ownerId,
+          )
+          .map((m) => m.noteId),
+      );
       const rows = await this.database.notes.toArray();
       let removed = 0;
 

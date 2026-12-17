@@ -359,23 +359,107 @@ fn copy_to_clipboard(
     text: String,
     html: Option<String>,
 ) -> Result<(), String> {
-    if text.len() > MAX_CLIPBOARD_BYTES
-        || html.as_ref().is_some_and(|h| h.len() > MAX_CLIPBOARD_BYTES)
-    {
+    if text.len() > MAX_CLIPBOARD_BYTES {
         return Err("clipboard payload too large".into());
     }
+    let safe_html = html
+        .as_deref()
+        .filter(|fragment| fragment.len() <= MAX_CLIPBOARD_BYTES);
 
     #[cfg(target_os = "windows")]
     {
         let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
-        win_clipboard::write(hwnd, &text, html.as_deref())
+        win_clipboard::write(hwnd, &text, safe_html)
     }
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (window, text, html);
+        let _ = (window, text, safe_html);
         Err("Desktop clipboard bridge is only available on Windows".into())
     }
+}
+
+fn is_safe_external_url(raw: &str) -> Option<tauri::Url> {
+    if raw.len() > 4096 || raw.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    let parsed = tauri::Url::parse(raw).ok()?;
+    match parsed.scheme() {
+        "https" | "http" => {
+            let host = parsed.host_str()?;
+            if host.eq_ignore_ascii_case("tauri.localhost")
+                || host.eq_ignore_ascii_case("ipc.localhost")
+            {
+                return None;
+            }
+            Some(parsed)
+        }
+        "mailto" => Some(parsed),
+        _ => None,
+    }
+}
+
+fn open_in_os_browser(url: &tauri::Url) -> Result<(), String> {
+    let serialized = url.as_str();
+    if serialized.chars().any(|c| c.is_control() || c == '"') {
+        return Err("refusing URL with control or quote characters".into());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "shell32")]
+        extern "system" {
+            fn ShellExecuteW(
+                hwnd: isize,
+                lp_operation: *const u16,
+                lp_file: *const u16,
+                lp_parameters: *const u16,
+                lp_directory: *const u16,
+                n_show_cmd: i32,
+            ) -> isize;
+        }
+        let op: Vec<u16> = "open\0".encode_utf16().collect();
+        let target: Vec<u16> = serialized.encode_utf16().chain(std::iter::once(0)).collect();
+        let rc = unsafe {
+            ShellExecuteW(
+                0,
+                op.as_ptr(),
+                target.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+                1, // SW_SHOWNORMAL
+            )
+        };
+        if rc <= 32 {
+            return Err(format!("ShellExecuteW failed with code {rc}"));
+        }
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(serialized)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(serialized)
+            .spawn()
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
+}
+
+#[tauri::command]
+fn open_external(url: String) -> Result<(), String> {
+    let parsed = is_safe_external_url(url.trim())
+        .ok_or_else(|| "Only http(s) and mailto external URLs are permitted".to_string())?;
+    open_in_os_browser(&parsed)
 }
 
 fn toggle_mini(app: &tauri::AppHandle) {
@@ -396,17 +480,38 @@ fn toggle_mini(app: &tauri::AppHandle) {
 }
 
 fn is_allowed_webview_url(url: &tauri::Url) -> bool {
-    matches!(url.scheme(), "tauri" | "asset" | "about" | "blob")
-        || matches!(
-            (url.scheme(), url.host_str()),
-            ("http" | "https", Some("tauri.localhost"))
-                | ("http", Some("localhost" | "127.0.0.1"))
-        )
-        || (url.scheme() == "https"
-            && url
-                .host_str()
-                .is_some_and(|h| h.ends_with(".supabase.co"))
-            && url.path().starts_with("/storage/v1/"))
+    match url.scheme() {
+        "tauri" | "asset" => true,
+        "about" => url.path() == "blank",
+        "blob" => {
+            let inner = url.path();
+            inner.starts_with("http://tauri.localhost/")
+                || inner.starts_with("https://tauri.localhost/")
+                || inner.starts_with("tauri://")
+                || (cfg!(debug_assertions)
+                    && (inner.starts_with("http://localhost:3000/")
+                        || inner.starts_with("http://127.0.0.1:3000/")))
+        }
+        "http" | "https" => match url.host_str() {
+            Some("tauri.localhost") => true,
+            #[cfg(debug_assertions)]
+            Some("localhost" | "127.0.0.1") if url.scheme() == "http" && url.port() == Some(3000) => {
+                true
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn handle_webview_navigation(url: &tauri::Url) -> bool {
+    if is_allowed_webview_url(url) {
+        return true;
+    }
+    if is_safe_external_url(url.as_str()).is_some() {
+        let _ = open_in_os_browser(url);
+    }
+    false
 }
 
 fn create_mini_window(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -425,7 +530,7 @@ fn create_mini_window(app: &tauri::AppHandle) -> tauri::Result<()> {
         .visible(false)
         .shadow(true)
         .center()
-        .on_navigation(|url| is_allowed_webview_url(url))
+        .on_navigation(|url| handle_webview_navigation(url))
         .build()?;
 
     Ok(())
@@ -447,7 +552,7 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         .center()
         .decorations(true)
         .theme(Some(Theme::Light))
-        .on_navigation(|url| is_allowed_webview_url(url))
+        .on_navigation(|url| handle_webview_navigation(url))
         .build()
     {
         Ok(window) => {
@@ -499,17 +604,14 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             save_local_backup,
             clear_local_backups,
-            copy_to_clipboard
+            copy_to_clipboard,
+            open_external
         ])
         .setup(|app| {
             show_or_create_main_window(app.handle());
 
-            // A failure here must never abort startup: another instance (or another
-            // app) may already own the hotkey, which would otherwise force-close.
-            if let Err(error) = create_mini_window(app.handle()) {
-                eprintln!("quick capture window unavailable: {error}");
-            }
-
+            // The quick-capture ("mini") window is created lazily on first Ctrl+Alt+N
+            // so startup does not spin up a hidden second SyncEngine + WebSocket.
             let shortcut = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::KeyN,

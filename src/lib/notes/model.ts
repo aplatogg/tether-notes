@@ -125,6 +125,29 @@ function compareTimestamps(left: ParsedTimestamp, right: ParsedTimestamp): numbe
   return 0;
 }
 
+function normalizeIsoForCompare(value: string): string {
+  return value
+    .trim()
+    .replace(/^(\d{4}-\d{2}-\d{2}) (\d{2}:\d{2}:\d{2})/u, "$1T$2")
+    .replace(/([+-]\d{2})$/u, "$1:00")
+    .replace(/([+-]\d{2})(\d{2})$/u, "$1:$2");
+}
+
+export function compareIsoTimestamps(left: string, right: string): number {
+  const parsedLeft = parseRfc3339Timestamp(normalizeIsoForCompare(left));
+  const parsedRight = parseRfc3339Timestamp(normalizeIsoForCompare(right));
+  if (parsedLeft && parsedRight) {
+    return compareTimestamps(parsedLeft, parsedRight);
+  }
+  const msLeft = Date.parse(left);
+  const msRight = Date.parse(right);
+  if (!Number.isNaN(msLeft) && !Number.isNaN(msRight)) {
+    if (msLeft === msRight) return 0;
+    return msLeft > msRight ? 1 : -1;
+  }
+  return left.localeCompare(right);
+}
+
 export function createDraftNote(input: CreateDraftNoteInput = {}): Note {
   const timestamp = new Date().toISOString();
   const {
@@ -154,6 +177,10 @@ export function createDraftNote(input: CreateDraftNoteInput = {}): Note {
 }
 
 export function displayTitle(note: Note): string {
+  if (note.shared && (note.lockHash || isEncryptedBody(note.body))) {
+    return "Locked note";
+  }
+
   const explicitTitle = note.title.trim();
 
   if (explicitTitle) {
@@ -333,7 +360,10 @@ export function filterNotes(notes: readonly Note[], filter: NoteFilter): Note[] 
       if (note.deletedAt === null) return false;
       if (selectedTag && !note.tags.some((tag) => normalizeTag(tag) === selectedTag)) return false;
       if (query.length === 0) return true;
-      return normalizeSearchText(note.title).includes(query);
+      if (normalizeSearchText(displayTitle(note)).includes(query)) return true;
+      if (note.lockHash || isEncryptedBody(note.body)) return false;
+      const bodyText = isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;
+      return normalizeSearchText(bodyText).includes(query);
     }
 
     if (note.deletedAt !== null) {

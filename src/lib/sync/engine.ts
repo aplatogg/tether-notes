@@ -1,4 +1,5 @@
 import type { NotesRepository } from "@/lib/db/repository";
+import { compareIsoTimestamps } from "@/lib/notes/model";
 import type { Note } from "@/lib/notes/types";
 
 export type SyncPhase =
@@ -123,6 +124,13 @@ this.isOnline =
   /** Rows from the most recent successful pull (null until the first one). */
   getLastPull(): Note[] | null {
     return this.lastPull ? [...this.lastPull] : null;
+  }
+
+  /** Immediately evicts a permanently deleted note from cached pull state. */
+  evictLocal(noteId: string): void {
+    if (this.lastPull) {
+      this.lastPull = this.lastPull.filter((item) => item.id !== noteId);
+    }
   }
 
 async start(): Promise<void> {
@@ -429,7 +437,7 @@ async stop(): Promise<void> {
 
         if (
           serverNote &&
-          Date.parse(serverNote.updatedAt) !== Date.parse(mutation.payload.updatedAt)
+          compareIsoTimestamps(serverNote.updatedAt, mutation.payload.updatedAt) !== 0
         ) {
           const taggedServerNote =
             serverNote.workspaceId && serverNote.userId !== this.userId
@@ -453,8 +461,39 @@ async stop(): Promise<void> {
           }
         }
       } catch (error) {
-        const title = (mutation.payload.title || "Untitled").trim().slice(0, 48);
         const detail = errorMessage(error);
+        const isWorkspaceOrRlsRejection =
+          /row-level security|must be a workspace member|foreign key constraint|note owner must be|note ownership is immutable/i.test(
+            detail,
+          );
+        if (isWorkspaceOrRlsRejection && mutation.payload.workspaceId) {
+          if (mutation.payload.userId === this.userId) {
+            // Workspace was deleted or user left it: rescue own note as personal.
+            try {
+              const rescuedPayload: Note = { ...mutation.payload, workspaceId: null };
+              const serverNote =
+                mutation.kind === "delete"
+                  ? await this.adapter.softDelete(rescuedPayload)
+                  : await this.adapter.upsert(rescuedPayload);
+              await this.repository.removeMutation(mutation.noteId, mutation.operationId);
+              if (serverNote) {
+                await this.repository.mergeRemote(serverNote);
+              }
+              continue;
+            } catch {
+              // Fall through to normal failure recording
+            }
+          } else {
+            // Foreign workspace note we no longer have membership to edit: evict dead mutation so sync doesn't wedge forever.
+            await this.repository.hardDelete(mutation.noteId);
+            this.evictLocal(mutation.noteId);
+            for (const listener of this.remoteListeners) {
+              listener({ type: "delete", noteId: mutation.noteId });
+            }
+            continue;
+          }
+        }
+        const title = (mutation.payload.title || "Untitled").trim().slice(0, 48);
         const labeled = new Error(`"${title}": ${detail}`);
         firstError ??= labeled;
         await this.repository.markMutationFailed(

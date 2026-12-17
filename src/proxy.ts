@@ -53,20 +53,12 @@ export function proxy(request: NextRequest) {
     "frame-ancestors 'none'",
   ].join("; ");
 
-  // Trusted Types is rolled out report-only: Firefox/Safari versions without
-  // support still get the nonce protection above.
-  const reportOnlyPolicy = [
-    "require-trusted-types-for 'script'",
-    "trusted-types dompurify",
-  ].join("; ");
-
   const requestHeaders = new Headers(request.headers);
   requestHeaders.set("x-nonce", nonce);
   requestHeaders.set("Content-Security-Policy", contentSecurityPolicy);
 
   const response = NextResponse.next({ request: { headers: requestHeaders } });
   response.headers.set("Content-Security-Policy", contentSecurityPolicy);
-  response.headers.set("Content-Security-Policy-Report-Only", reportOnlyPolicy);
   return response;
 }
 

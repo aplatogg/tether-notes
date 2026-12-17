@@ -3,7 +3,13 @@ const CURRENT_ITERATIONS = 600_000;
 const MIN_ITERATIONS = 100_000;
 const MAX_ITERATIONS = 2_000_000;
 const KEY_LENGTH = 32;
-const ENCRYPTED_PREFIX = "enc:v1:";
+const ENCRYPTED_V1_PREFIX = "enc:v1:";
+const ENCRYPTED_V2_PREFIX = "enc:v2:";
+
+function aadBytes(noteId?: string): BufferSource | undefined {
+  if (!noteId) return undefined;
+  return new TextEncoder().encode(`tether:note:v2:${noteId}`) as unknown as BufferSource;
+}
 
 function toBase64(bytes: Uint8Array): string {
   let binary = "";
@@ -136,7 +142,10 @@ export function isLockSecret(value: string | null | undefined): boolean {
 
 /** True when a note body carries an AES-256-GCM encrypted payload. */
 export function isEncryptedBody(body: string | null | undefined): boolean {
-  return typeof body === "string" && body.startsWith(ENCRYPTED_PREFIX);
+  return (
+    typeof body === "string" &&
+    (body.startsWith(ENCRYPTED_V1_PREFIX) || body.startsWith(ENCRYPTED_V2_PREFIX))
+  );
 }
 
 /**
@@ -151,33 +160,53 @@ export async function deriveLockedBodyKey(pin: string, lockSecret: string): Prom
 }
 
 /** Encrypts a plaintext note body with a pre-derived AES-256-GCM `CryptoKey`. */
-export async function encryptBodyWithKey(plaintext: string, key: CryptoKey): Promise<string> {
+export async function encryptBodyWithKey(
+  plaintext: string,
+  key: CryptoKey,
+  noteId?: string,
+): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const encoded = new TextEncoder().encode(plaintext);
+  const aad = aadBytes(noteId);
   const cipherBuffer = await crypto.subtle.encrypt(
-    { name: "AES-GCM", iv: iv as unknown as BufferSource },
+    aad
+      ? { name: "AES-GCM", iv: iv as unknown as BufferSource, additionalData: aad }
+      : { name: "AES-GCM", iv: iv as unknown as BufferSource },
     key,
     encoded as unknown as BufferSource,
   );
-  return `${ENCRYPTED_PREFIX}${toBase64(iv)}:${toBase64(new Uint8Array(cipherBuffer))}`;
+  const prefix = aad ? ENCRYPTED_V2_PREFIX : ENCRYPTED_V1_PREFIX;
+  return `${prefix}${toBase64(iv)}:${toBase64(new Uint8Array(cipherBuffer))}`;
 }
 
 /**
- * Decrypts an `enc:v1:<iv>:<ciphertext>` note body with a pre-derived
- * AES-256-GCM `CryptoKey`. Returns `null` if decryption fails.
+ * Decrypts an `enc:v1:<iv>:<ciphertext>` or `enc:v2:<iv>:<ciphertext>` note body
+ * with a pre-derived AES-256-GCM `CryptoKey`. Returns `null` if decryption fails
+ * or if the body is not encrypted.
  */
-export async function decryptBodyWithKey(body: string, key: CryptoKey): Promise<string | null> {
-  if (!isEncryptedBody(body)) return body;
+export async function decryptBodyWithKey(
+  body: string,
+  key: CryptoKey,
+  noteId?: string,
+): Promise<string | null> {
+  if (!isEncryptedBody(body)) return null;
 
-  const payload = body.slice(ENCRYPTED_PREFIX.length);
-  const [ivPart, cipherPart] = payload.split(":");
-  if (!ivPart || !cipherPart) return null;
+  const isV2 = body.startsWith(ENCRYPTED_V2_PREFIX);
+  const payload = body.slice(isV2 ? ENCRYPTED_V2_PREFIX.length : ENCRYPTED_V1_PREFIX.length);
+  const parts = payload.split(":");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) return null;
+  const [ivPart, cipherPart] = parts;
 
   try {
     const iv = fromBase64(ivPart);
     const ciphertext = fromBase64(cipherPart);
+    if (iv.length !== 12 || ciphertext.length < 16) return null;
+    if (isV2 && !noteId) return null;
+    const aad = isV2 ? aadBytes(noteId) : undefined;
     const plainBuffer = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: iv as unknown as BufferSource },
+      aad
+        ? { name: "AES-GCM", iv: iv as unknown as BufferSource, additionalData: aad }
+        : { name: "AES-GCM", iv: iv as unknown as BufferSource },
       key,
       ciphertext as unknown as BufferSource,
     );
@@ -189,26 +218,28 @@ export async function decryptBodyWithKey(body: string, key: CryptoKey): Promise<
 
 /**
  * Encrypts a plaintext note body with AES-256-GCM using a key derived from the
- * user's PIN and the salt/iteration count inside `lockSecret`. Returns `enc:v1:<iv>:<ciphertext>`.
+ * user's PIN and the salt/iteration count inside `lockSecret`.
  */
 export async function encryptLockedBody(
   plaintext: string,
   pin: string,
   lockSecret: string,
+  noteId?: string,
 ): Promise<string> {
   const key = await deriveLockedBodyKey(pin, lockSecret);
-  return encryptBodyWithKey(plaintext, key);
+  return encryptBodyWithKey(plaintext, key, noteId);
 }
 
 /**
- * Decrypts an `enc:v1:<iv>:<ciphertext>` note body with the user's PIN and
- * `lockSecret`. Legacy unencrypted bodies are returned as-is for backward
- * compatibility. Returns `null` if the PIN or ciphertext is invalid.
+ * Decrypts an `enc:v1:` or `enc:v2:` note body with the user's PIN and
+ * `lockSecret`. Legacy unencrypted bodies are returned as-is after verifying PIN.
+ * Returns `null` if the PIN, AAD, or ciphertext is invalid.
  */
 export async function decryptLockedBody(
   body: string,
   pin: string,
   lockSecret: string,
+  noteId?: string,
 ): Promise<string | null> {
   if (!isEncryptedBody(body)) {
     const ok = await verifyLockPin(pin, lockSecret);
@@ -218,20 +249,9 @@ export async function decryptLockedBody(
   const parsed = parseLockSecret(lockSecret);
   if (!parsed) return null;
 
-  const payload = body.slice(ENCRYPTED_PREFIX.length);
-  const [ivPart, cipherPart] = payload.split(":");
-  if (!ivPart || !cipherPart) return null;
-
   try {
-    const iv = fromBase64(ivPart);
-    const ciphertext = fromBase64(cipherPart);
     const key = await deriveAesKey(pin, parsed.salt, parsed.iterations, ["decrypt"]);
-    const plainBuffer = await crypto.subtle.decrypt(
-      { name: "AES-GCM", iv: iv as unknown as BufferSource },
-      key,
-      ciphertext as unknown as BufferSource,
-    );
-    return new TextDecoder().decode(plainBuffer);
+    return decryptBodyWithKey(body, key, noteId);
   } catch {
     return null;
   }

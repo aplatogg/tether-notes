@@ -7,8 +7,9 @@ export function ServiceWorkerRegistration() {
     if (
       process.env.NODE_ENV !== "production" ||
       !("serviceWorker" in navigator) ||
-      // The Tauri shell serves the export from a custom protocol without SW support.
-      "__TAURI_INTERNALS__" in window
+      // Native shells (Tauri / Capacitor Android) bundle local static assets directly.
+      "__TAURI_INTERNALS__" in window ||
+      "Capacitor" in window
     ) {
       return;
     }

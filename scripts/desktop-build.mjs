@@ -79,3 +79,29 @@ if (existsSync(tauriConfPath) && scriptHashes.size > 0) {
   writeFileSync(tauriConfPath, `${JSON.stringify(conf, null, 2)}\n`, "utf8");
   console.log(`Updated tauri.conf.json CSP with ${scriptHashes.size} SHA-256 inline script hashes (no 'unsafe-inline' in script-src).`);
 }
+
+if (process.env.ANDROID_STATIC_CSP === "1" && scriptHashes.size > 0) {
+  const hashList = [...scriptHashes].sort().join(" ");
+  const metaCsp = [
+    "default-src 'self'",
+    `script-src 'self' ${hashList}`,
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data: blob: https://*.supabase.co",
+    "media-src 'self' data: blob: https://*.supabase.co",
+    "font-src 'self' data:",
+    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co",
+    "worker-src 'self' blob:",
+    "manifest-src 'self'",
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+  ].join("; ");
+  const metaTag = `<meta http-equiv="Content-Security-Policy" content="${metaCsp.replace(/"/g, "&quot;")}">`;
+  for (const file of htmlFiles) {
+    const html = readFileSync(file, "utf8");
+    if (html.includes('http-equiv="Content-Security-Policy"')) continue;
+    const updated = html.replace(/<head>/i, `<head>${metaTag}`);
+    writeFileSync(file, updated, "utf8");
+  }
+  console.log(`Injected static SHA-256 CSP <meta> into ${htmlFiles.length} HTML files for Android.`);
+}
