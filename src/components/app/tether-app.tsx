@@ -93,6 +93,7 @@ import { NotesRepository } from "@/lib/db/repository";
 import { setSharedNoteGroup, setShareAutogroup } from "@/lib/supabase/sharing";
 import {
   acceptWorkspaceInvite,
+  clearCachedWorkspaces,
   createWorkspace,
   declineWorkspaceInvite,
   deleteWorkspace,
@@ -101,8 +102,11 @@ import {
   listMyInvites,
   listMyWorkspaces,
   listWorkspaceMembers,
+  mergeDisplayWorkspaces,
+  readCachedWorkspaces,
   removeWorkspaceMember,
   renameWorkspace,
+  writeCachedWorkspaces,
   type Workspace,
   type WorkspaceInvite,
   type WorkspaceMember,
@@ -216,7 +220,9 @@ function NotesWorkspace({
   const [creatingGroup, setCreatingGroup] = useState(false);
   const [newGroupName, setNewGroupName] = useState("");
   const [newGroupError, setNewGroupError] = useState<string | null>(null);
-  const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
+  const [workspaces, setWorkspaces] = useState<Workspace[]>(() => readCachedWorkspaces(userId));
+  const wsRetryTimerRef = useRef<number | null>(null);
+  const lastSyncedWsRefreshRef = useRef(0);
   const [invites, setInvites] = useState<WorkspaceInvite[]>([]);
   // null = every note (All notes), "personal" = notes outside any workspace,
   // a workspace id = that workspace. These were one null before, which mixed
@@ -448,16 +454,21 @@ function NotesWorkspace({
     ],
   );
 
+  const displayedWorkspaces = useMemo(
+    () => mergeDisplayWorkspaces(workspaces, notesWithDraft),
+    [workspaces, notesWithDraft],
+  );
+
   const workspaceCounts = useMemo(() => {
     const totals = new Map<string, number>();
-    workspaces.forEach((ws) => {
+    displayedWorkspaces.forEach((ws) => {
       totals.set(
         ws.id,
         filterNotes(notesWithDraft, { scope: "all", workspace: ws.id }).length,
       );
     });
     return totals;
-  }, [notesWithDraft, workspaces]);
+  }, [notesWithDraft, displayedWorkspaces]);
 
   const personalCount = useMemo(
     () => filterNotes(notesWithDraft, { scope: "all", workspace: null }).length,
@@ -466,24 +477,57 @@ function NotesWorkspace({
 
   async function refreshWorkspaces() {
     if (!client) return;
-    try {
-      const [list, inviteList] = await Promise.all([
-        listMyWorkspaces(client),
-        listMyInvites(client),
-      ]);
-      setWorkspaces(list);
-      setInvites(inviteList);
-    } catch {
-      // surfaced via workspaceError when relevant
+    const [wsRes, inviteRes] = await Promise.allSettled([
+      listMyWorkspaces(client),
+      listMyInvites(client),
+    ]);
+    if (wsRes.status === "fulfilled") {
+      if (wsRetryTimerRef.current !== null) {
+        window.clearTimeout(wsRetryTimerRef.current);
+        wsRetryTimerRef.current = null;
+      }
+      setWorkspaces(wsRes.value);
+      writeCachedWorkspaces(userId, wsRes.value);
+    } else if (wsRetryTimerRef.current === null && typeof window !== "undefined") {
+      wsRetryTimerRef.current = window.setTimeout(() => {
+        wsRetryTimerRef.current = null;
+        void refreshWorkspaces();
+      }, 3500);
+    }
+    if (inviteRes.status === "fulfilled") {
+      setInvites(inviteRes.value);
     }
   }
 
   useEffect(() => {
     if (!client || !userId) return;
     const timer = window.setTimeout(() => void refreshWorkspaces(), 0);
-    return () => window.clearTimeout(timer);
+    const handleRecover = () => void refreshWorkspaces();
+    window.addEventListener("focus", handleRecover);
+    window.addEventListener("online", handleRecover);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener("focus", handleRecover);
+      window.removeEventListener("online", handleRecover);
+      if (wsRetryTimerRef.current !== null) {
+        window.clearTimeout(wsRetryTimerRef.current);
+        wsRetryTimerRef.current = null;
+      }
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, userId]);
+
+  useEffect(() => {
+    if (!client || !userId) return;
+    if (workspace.syncState.phase !== "synced") return;
+    if (!displayedWorkspaces.some((ws) => ws.isFallback)) return;
+    const nowMs = Date.now();
+    if (nowMs - lastSyncedWsRefreshRef.current < 5000) return;
+    lastSyncedWsRefreshRef.current = nowMs;
+    const timer = window.setTimeout(() => void refreshWorkspaces(), 0);
+    return () => window.clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, userId, workspace.syncState.phase, displayedWorkspaces]);
 
   // Live-refresh the workspace list + invite inbox when our membership rows change
   // (invited / accepted / removed), so an already-open session sees it without reload.
@@ -951,6 +995,7 @@ async function handleDeleteForever() {
       const id = await createWorkspace(client, newWorkspaceName.trim());
       const list = await listMyWorkspaces(client);
       setWorkspaces(list);
+      writeCachedWorkspaces(userId, list);
       setCreatingWorkspace(false);
       setNewWorkspaceName("");
       handleWorkspaceSelect(id);
@@ -1068,7 +1113,9 @@ async function handleDeleteForever() {
     setWorkspaceError(null);
     try {
       await leaveWorkspace(client, leftId);
-      setWorkspaces(await listMyWorkspaces(client));
+      const list = await listMyWorkspaces(client);
+      setWorkspaces(list);
+      writeCachedWorkspaces(userId, list);
       setMembersDialog(null);
       if (selectedWorkspace === leftId) setSelectedWorkspace(null);
       if (draft?.workspaceId === leftId) {
@@ -1468,7 +1515,7 @@ async function handleDeleteForever() {
               <span>Personal</span>
               <span className="num">{personalCount}</span>
             </button>
-            {workspaces.map((ws) => (
+            {displayedWorkspaces.map((ws) => (
               <div className="workspace-row" key={ws.id}>
                 {editingWs?.id === ws.id ? (
                   <form
@@ -1511,7 +1558,7 @@ async function handleDeleteForever() {
                     <span className="num">{workspaceCounts.get(ws.id) ?? 0}</span>
                   </button>
                 )}
-                {editingWs?.id === ws.id ? null : (
+                {editingWs?.id === ws.id || ws.isFallback ? null : (
                   <button
                     type="button"
                     className="workspace-manage workspace-menu-trigger"
@@ -2040,7 +2087,7 @@ async function handleDeleteForever() {
               onFolderSelect={handleFolderSelect}
               shareGroups={shareGroups}
               selectedShareGroup={selectedShareGroup}
-              workspaces={workspaces}
+              workspaces={displayedWorkspaces}
               selectedWorkspace={selectedWorkspace}
               onWorkspaceSelect={handleWorkspaceSelect}
               onShareGroupSelect={handleShareGroupSelect}
@@ -2063,7 +2110,7 @@ async function handleDeleteForever() {
               isDirty={isDirty}
               isLocalOnly={workspace.syncState.phase === "local-only"}
               folders={folders}
-              workspaces={workspaces}
+              workspaces={displayedWorkspaces}
               onChange={handleDraftChange}
               onCommitNoteBody={(noteId, body) => {
                 void (async () => {
@@ -2110,7 +2157,7 @@ async function handleDeleteForever() {
       <CommandPalette
         open={paletteOpen}
         notes={notesWithDraft}
-        workspaces={workspaces}
+        workspaces={displayedWorkspaces}
         folders={folders}
         themeMode={themeMode}
         focusMode={focusMode}
@@ -2275,6 +2322,7 @@ function CloudWorkspace({
         }
         clearAiConfig();
         clearPlainTextCache();
+        clearCachedWorkspaces(currentUserId);
         try {
           globalThis.localStorage?.removeItem("tether-reminders-fired");
         } catch {
@@ -2311,6 +2359,7 @@ function CloudWorkspace({
         }
         clearAiConfig();
         clearPlainTextCache();
+        clearCachedWorkspaces(currentUserId);
         try {
           globalThis.localStorage?.removeItem("tether-reminders-fired");
         } catch {

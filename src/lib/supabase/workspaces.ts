@@ -4,6 +4,77 @@ export interface Workspace {
   id: string;
   name: string;
   role: "owner" | "member";
+  isFallback?: boolean;
+}
+
+export function workspaceCacheKey(userId: string): string {
+  return `tether:workspaces:${userId}`;
+}
+
+export function readCachedWorkspaces(userId: string | null): Workspace[] {
+  if (!userId || typeof globalThis.localStorage === "undefined") return [];
+  try {
+    const raw = globalThis.localStorage.getItem(workspaceCacheKey(userId));
+    if (!raw) return [];
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: Workspace[] = [];
+    for (const item of parsed) {
+      if (!item || typeof item !== "object") continue;
+      const rec = item as { id?: unknown; name?: unknown; role?: unknown };
+      if (typeof rec.id !== "string" || !rec.id || typeof rec.name !== "string" || !rec.name) continue;
+      out.push({
+        id: rec.id,
+        name: rec.name,
+        role: rec.role === "owner" ? "owner" : "member",
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+export function writeCachedWorkspaces(userId: string | null, list: readonly Workspace[]): void {
+  if (!userId || typeof globalThis.localStorage === "undefined") return;
+  try {
+    const clean = list
+      .filter((ws) => !ws.isFallback && typeof ws.id === "string" && ws.id && typeof ws.name === "string" && ws.name)
+      .map((ws) => ({ id: ws.id, name: ws.name, role: ws.role === "owner" ? "owner" : "member" }));
+    globalThis.localStorage.setItem(workspaceCacheKey(userId), JSON.stringify(clean));
+  } catch {
+    // ignore storage quota/privacy errors
+  }
+}
+
+export function clearCachedWorkspaces(userId: string | null): void {
+  if (!userId || typeof globalThis.localStorage === "undefined") return;
+  try {
+    globalThis.localStorage.removeItem(workspaceCacheKey(userId));
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function mergeDisplayWorkspaces(
+  workspaces: readonly Workspace[],
+  notes: readonly { workspaceId?: string | null; deletedAt: string | null }[],
+): Workspace[] {
+  const known = new Set(workspaces.map((ws) => ws.id));
+  const fallbacks: Workspace[] = [];
+  for (const note of notes) {
+    if (note.deletedAt !== null || !note.workspaceId || known.has(note.workspaceId)) {
+      continue;
+    }
+    known.add(note.workspaceId);
+    fallbacks.push({
+      id: note.workspaceId,
+      name: "Workspace (syncing…)",
+      role: "member",
+      isFallback: true,
+    });
+  }
+  return fallbacks.length > 0 ? [...workspaces, ...fallbacks] : [...workspaces];
 }
 
 export interface WorkspaceMember {
