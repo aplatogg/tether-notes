@@ -202,6 +202,7 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
   const knownUpdatedAt = new Map<string, string>();
   let knownUserId: string | null = null;
   let hasPulledForUserId: string | null = null;
+  let subGeneration = 0;
 
   const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
     const res = await client.request<CloudflarePullResponse>("/api/notes", {
@@ -270,13 +271,19 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
 
     async purge(noteId, options) {
       const qs = options?.onlyTrashed ? "?onlyTrashed=1" : "";
-      await client.request(`/api/notes/${encodeURIComponent(noteId)}${qs}`, {
-        method: "DELETE",
-      });
+      const res = await client.request<{ ok?: boolean; skipped?: string }>(
+        `/api/notes/${encodeURIComponent(noteId)}${qs}`,
+        { method: "DELETE" },
+      );
+      if (res?.ok === false || res?.skipped === "not-trashed") {
+        return false;
+      }
       knownUpdatedAt.delete(noteId);
+      return true;
     },
 
     async subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
+      const myGen = ++subGeneration;
       let stopped = false;
       let inFlight = false;
       let lastWsSignature: string | null = null;
@@ -306,12 +313,20 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         inFlight = true;
         try {
           if (hasPulledForUserId !== userId) {
-            const notes = await pullCloudflareNotes(userId);
-            if (stopped) return;
-            for (const n of notes) {
-              await onRemoteNote(n);
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("tether:workspaces-changed"));
+            }
+            if (onWorkspaceChange) {
+              await onWorkspaceChange();
+            } else {
+              const notes = await pullCloudflareNotes(userId);
+              if (stopped) return;
+              for (const n of notes) {
+                await onRemoteNote(n);
+              }
             }
             consecutiveErrors = 0;
+            return;
           }
 
           const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
@@ -373,9 +388,11 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
       return async () => {
         stopped = true;
         globalThis.clearInterval(intervalId);
-        knownUpdatedAt.clear();
-        knownUserId = null;
-        hasPulledForUserId = null;
+        if (myGen === subGeneration) {
+          knownUpdatedAt.clear();
+          knownUserId = null;
+          hasPulledForUserId = null;
+        }
       };
     },
   };

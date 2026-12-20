@@ -93,6 +93,11 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   reset_at INTEGER NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS kv_delete_queue (
+  path TEXT PRIMARY KEY,
+  created_at TEXT NOT NULL
+);
+
 CREATE INDEX IF NOT EXISTS idx_notes_user_updated ON notes(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_notes_workspace_updated ON notes(workspace_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id);

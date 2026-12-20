@@ -293,8 +293,7 @@ function insertImageFileIntoView(view: EditorView, file: File | undefined): bool
   const reader = new FileReader();
   reader.onload = () => {
     if (typeof reader.result === "string") {
-      const currentLen = view.state.doc.textContent.length;
-      if (currentLen + reader.result.length > MAX_INLINE_HTML_BUDGET_BYTES) {
+      if (!fitsInlineBudget(view.dom.innerHTML, reader.result)) {
         window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
         return;
       }
@@ -1010,9 +1009,6 @@ export function RichEditor({
 
   useEffect(() => {
     isDirtyRef.current = isDirty;
-    if (!isDirty) {
-      hasLocalEditWhileFocusedRef.current = false;
-    }
   }, [isDirty]);
 
   useEffect(() => {
@@ -1079,6 +1075,7 @@ export function RichEditor({
         openOnClick: false,
         autolink: true,
         linkOnPaste: false,
+        HTMLAttributes: { rel: "noopener noreferrer nofollow ugc" },
         isAllowedUri: (url) => isSafeHref(url),
       }),
       TaskList,
@@ -1149,11 +1146,13 @@ export function RichEditor({
     },
     onBlur: ({ editor: instance }) => {
       hasLocalEditWhileFocusedRef.current = false;
-      const pendingExternal = pendingExternalValueRef.current;
-      pendingExternalValueRef.current = null;
-      if (!isDirtyRef.current && pendingExternal && pendingExternal !== instance.getHTML()) {
-        instance.commands.setContent(pendingExternal, { emitUpdate: false });
-        lastEmittedHtmlRef.current = instance.getHTML();
+      if (!isDirtyRef.current) {
+        const pendingExternal = pendingExternalValueRef.current;
+        pendingExternalValueRef.current = null;
+        if (pendingExternal && pendingExternal !== instance.getHTML()) {
+          instance.commands.setContent(pendingExternal, { emitUpdate: false });
+          lastEmittedHtmlRef.current = instance.getHTML();
+        }
       }
       window.setTimeout(() => {
         setSlashMatch(null);
@@ -1232,6 +1231,10 @@ export function RichEditor({
 
   function handleInsertVoice(payload: VoiceNotePayload) {
     if (!editor) return;
+    if (!fitsInlineBudget(editor.getHTML(), payload.dataUrl)) {
+      window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
+      return;
+    }
     const m = Math.floor(payload.durationSec / 60);
     const s = payload.durationSec % 60;
     const duration = `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
@@ -1346,6 +1349,17 @@ export function RichEditor({
   }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkOpenManual, noteLinkCandidates, noteLinkIndex]);
 
   useEffect(() => {
+    if (!editor || isDirty || editor.isFocused) return;
+    hasLocalEditWhileFocusedRef.current = false;
+    const pendingExternal = pendingExternalValueRef.current;
+    pendingExternalValueRef.current = null;
+    if (pendingExternal && pendingExternal !== editor.getHTML()) {
+      editor.commands.setContent(pendingExternal, { emitUpdate: false });
+      lastEmittedHtmlRef.current = editor.getHTML();
+    }
+  }, [editor, isDirty]);
+
+  useEffect(() => {
     if (!editor) return;
     editor.setEditable(!readOnly);
   }, [editor, readOnly]);
@@ -1364,29 +1378,12 @@ export function RichEditor({
       pendingExternalValueRef.current = null;
       return;
     }
-    if (
-      editor.isFocused &&
-      (isDirtyRef.current || hasLocalEditWhileFocusedRef.current || !editor.state.selection.empty)
-    ) {
+    if (editor.isFocused) {
       pendingExternalValueRef.current = incoming;
       return;
     }
     pendingExternalValueRef.current = null;
-    const prevFrom = editor.state.selection.from;
-    const prevScroll = scrollWrapRef.current?.scrollTop ?? 0;
-    const wasFocused = editor.isFocused;
     editor.commands.setContent(incoming, { emitUpdate: false });
-    if (wasFocused) {
-      const clamped = Math.max(0, Math.min(prevFrom, editor.state.doc.content.size));
-      try {
-        editor.commands.setTextSelection(clamped);
-      } catch {
-        // ignore invalid selection position
-      }
-      if (scrollWrapRef.current) {
-        scrollWrapRef.current.scrollTop = prevScroll;
-      }
-    }
     lastEmittedHtmlRef.current = editor.getHTML();
   }, [editor, value]);
 
@@ -1617,6 +1614,10 @@ export function RichEditor({
         open={sketchOpen}
         onClose={() => setSketchOpen(false)}
         onInsert={(dataUrl) => {
+          if (!fitsInlineBudget(editor.getHTML(), dataUrl)) {
+            window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
+            return;
+          }
           editor.chain().focus().setImage({ src: dataUrl, alt: "Sketch" }).run();
         }}
       />

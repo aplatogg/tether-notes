@@ -194,7 +194,7 @@ interface WorkspaceProps {
   adapter: SyncAdapter | null;
   client: CloudflareTetherClient | null;
   onSignOut?: () => Promise<void>;
-  onDeleteAccount?: () => Promise<void>;
+  onDeleteAccount?: (password: string) => Promise<void>;
   onSignIn?: () => void;
   bootWarning?: string | null;
 }
@@ -375,7 +375,7 @@ function NotesWorkspace({
   const candidateDraft = isDirty
     ? draft
     : workspace.notes !== undefined && !workspace.isLoading
-      ? (storedSelected ?? (draft?.id === selectedId ? draft : null))
+      ? (storedSelected ?? (draft?.id === selectedId && draft.syncStatus !== "synced" ? draft : null))
       : (storedSelected ?? draft);
   // Trashed notes stay selectable so the editor can offer restore / delete forever.
   const activeDraft = candidateDraft;
@@ -383,6 +383,27 @@ function NotesWorkspace({
   useEffect(() => {
     activeDraftRef.current = activeDraft;
   }, [activeDraft]);
+
+  useEffect(() => {
+    if (
+      selectedId !== null &&
+      !isDirty &&
+      workspace.notes !== undefined &&
+      !workspace.isLoading &&
+      !storedSelected &&
+      draft?.syncStatus === "synced"
+    ) {
+      draftRevision.current += 1;
+      selectedIdRef.current = null;
+      activeDraftRef.current = null;
+      queueMicrotask(() => {
+        setSelectedId(null);
+        setDraft(null);
+        setDirtyState(false);
+        setMobilePane("list");
+      });
+    }
+  }, [selectedId, isDirty, workspace.notes, workspace.isLoading, storedSelected, draft?.syncStatus]);
 
   const notesWithDraft = useMemo(() => {
     const notes = workspace.notes ?? [];
@@ -493,6 +514,13 @@ function NotesWorkspace({
       }
       setWorkspaces(wsRes.value);
       writeCachedWorkspaces(userId, wsRes.value);
+      if (
+        selectedWorkspace &&
+        selectedWorkspace !== "personal" &&
+        !wsRes.value.some((ws) => ws.id === selectedWorkspace)
+      ) {
+        setSelectedWorkspace(null);
+      }
     } else if (wsRetryTimerRef.current === null && typeof window !== "undefined") {
       wsRetryTimerRef.current = window.setTimeout(() => {
         wsRetryTimerRef.current = null;
@@ -630,6 +658,7 @@ function NotesWorkspace({
 
   const lastFlushPromiseRef = useRef<Promise<void>>(Promise.resolve());
   const confirmingDeleteRef = useRef(false);
+  const skipFlushOnUnmountRef = useRef(false);
 
   const persistAutosave = useEffectEvent((candidate: Note, revision: number) => {
     if (confirmingDeleteRef.current) return;
@@ -671,6 +700,7 @@ function NotesWorkspace({
   }
 
   const flushOnUnload = useEffectEvent(() => {
+    if (skipFlushOnUnmountRef.current) return;
     void flushCurrentDraft();
   });
 
@@ -891,11 +921,18 @@ function NotesWorkspace({
 async function handleDeleteForever() {
     if (!activeDraft) return;
     if (!window.confirm("Delete this note permanently? This cannot be undone.")) return;
+    if (autosaveTimerRef.current !== null) {
+      window.clearTimeout(autosaveTimerRef.current);
+      autosaveTimerRef.current = null;
+    }
     try {
       await workspace.deleteForever(activeDraft.id);
+      draftRevision.current += 1;
+      selectedIdRef.current = null;
+      activeDraftRef.current = null;
       setDraft(null);
       setSelectedId(null);
-      setIsDirty(false);
+      setDirtyState(false);
       setMobilePane("list");
     } catch {
       // The workspace surfaces storage errors.
@@ -918,7 +955,7 @@ async function handleDeleteForever() {
       activeDraftRef.current = null;
       setDraft(null);
       setSelectedId(null);
-      setIsDirty(false);
+      setDirtyState(false);
       setMobilePane("list");
     } catch (error) {
       window.alert(error instanceof Error ? error.message : String(error));
@@ -932,7 +969,7 @@ async function handleDeleteForever() {
     activeDraftRef.current = null;
     setSelectedId(null);
     setDraft(null);
-    setIsDirty(false);
+    setDirtyState(false);
     setMobilePane("list");
     setNavOpen(false);
   }
@@ -1422,6 +1459,7 @@ async function handleDeleteForever() {
         workspace.syncNow(),
         new Promise<void>((resolve) => window.setTimeout(resolve, 3500)),
       ]);
+      skipFlushOnUnmountRef.current = true;
       await onSignOut();
     } finally {
       setIsSigningOut(false);
@@ -1435,11 +1473,15 @@ async function handleDeleteForever() {
       "Type DELETE to permanently delete your Tether Notes account and all synced cloud notes. This cannot be undone.",
     );
     if (typed !== "DELETE") return;
+    const password = window.prompt("Enter your account password to confirm deletion:");
+    if (!password) return;
     await flushCurrentDraft();
     setIsDeletingAccount(true);
+    skipFlushOnUnmountRef.current = true;
     try {
-      await onDeleteAccount();
+      await onDeleteAccount(password);
     } catch (error) {
+      skipFlushOnUnmountRef.current = false;
       window.alert(error instanceof Error ? error.message : String(error));
     } finally {
       setIsDeletingAccount(false);
@@ -2282,6 +2324,7 @@ function CloudWorkspace({
   const [authError, setAuthError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [useLocalMode, setUseLocalMode] = useState(false);
+  const [accountTransition, setAccountTransition] = useState<"signing-out" | "deleting" | null>(null);
   const adapter = useMemo(() => createCloudflareSyncAdapter(client), [client]);
 
   useEffect(() => {
@@ -2345,6 +2388,16 @@ function CloudWorkspace({
     );
   }
 
+  if (accountTransition) {
+    return (
+      <main className="app-loading" aria-busy="true">
+        <Brand />
+        <div className="loading-line" />
+        <p>{accountTransition === "deleting" ? "Deleting account…" : "Signing out…"}</p>
+      </main>
+    );
+  }
+
   if (!session) {
     return (
       <AuthPanel
@@ -2364,6 +2417,10 @@ function CloudWorkspace({
       client={client}
       onSignOut={async () => {
         const currentUserId = session.user.id;
+        // Unmount <NotesWorkspace> first so SyncEngine, mirror timers, and
+        // unmount handlers stop before wiping IndexedDB and desktop backups.
+        setAccountTransition("signing-out");
+        await new Promise((resolve) => window.setTimeout(resolve, 60));
         clearAiConfig();
         clearPlainTextCache();
         clearCachedWorkspaces(currentUserId);
@@ -2374,9 +2431,6 @@ function CloudWorkspace({
         }
         await clearBackupDirectory();
 
-        // Privacy on shared machines: wipe this account's local cache when nothing
-        // is pending sync, or if the user confirms discarding offline pending edits,
-        // BEFORE calling signOut() so UI doesn't unmount/re-login mid-wipe.
         const database = getNotesDatabase();
         if (database) {
           const repository = new NotesRepository(database);
@@ -2398,11 +2452,23 @@ function CloudWorkspace({
           }
         } catch {
           await client.auth.signOut({ scope: "local" });
+        } finally {
+          setAccountTransition(null);
         }
       }}
-      onDeleteAccount={async () => {
+      onDeleteAccount={async (password: string) => {
         const currentUserId = session.user.id;
-        await client.request("/api/auth/account", { method: "DELETE" });
+        setAccountTransition("deleting");
+        await new Promise((resolve) => window.setTimeout(resolve, 60));
+        try {
+          await client.request("/api/auth/account", {
+            method: "DELETE",
+            body: JSON.stringify({ password }),
+          });
+        } catch (err) {
+          setAccountTransition(null);
+          throw err;
+        }
         clearAiConfig();
         clearPlainTextCache();
         clearCachedWorkspaces(currentUserId);
@@ -2419,6 +2485,7 @@ function CloudWorkspace({
         }
         await clearLocalDesktopBackups(currentUserId);
         await client.auth.signOut({ scope: "local" });
+        setAccountTransition(null);
       }}
     />
   );

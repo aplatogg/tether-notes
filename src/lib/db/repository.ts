@@ -559,14 +559,62 @@ export class NotesRepository {
     );
   }
 
-  async clearUserData(userId: string | null): Promise<ClearUserDataResult> {
-    const ownerId = userIdSchema.parse(userId);
+  async completeMutation(
+    noteId: string,
+    operationId: string,
+    serverNote?: Note,
+  ): Promise<"completed" | "applied-server" | "skipped"> {
+    const id = z.string().min(1).parse(noteId);
+    const expectedOperationId = z.string().min(1).parse(operationId);
+    const parsedServer = serverNote
+      ? parseNote({ ...withoutSyncError(parseNote(serverNote)), syncStatus: "synced" })
+      : null;
 
     return this.database.transaction(
       "rw",
       this.database.notes,
       this.database.outbox,
       async () => {
+        const mutation = await this.database.outbox.get(id);
+        if (!mutation || mutation.operationId !== expectedOperationId) {
+          return "skipped";
+        }
+
+        await this.database.outbox.delete(id);
+
+        if (
+          parsedServer &&
+          compareIsoTimestamps(parsedServer.updatedAt, mutation.payload.updatedAt) !== 0
+        ) {
+          await this.database.notes.put(toStoredNote(parsedServer));
+          return "applied-server";
+        }
+
+        const note = await this.database.notes.get(id);
+        if (note) {
+          const synced = parseNote({
+            ...withoutSyncError(parseNote(fromStoredNote(note))),
+            syncStatus: "synced",
+          });
+          await this.database.notes.put(toStoredNote(synced));
+        }
+
+        return "completed";
+      },
+    );
+  }
+
+  async clearUserData(userId: string | null): Promise<ClearUserDataResult> {
+    const ownerId = userIdSchema.parse(userId);
+    const foldersMetaKey = ownerId === null ? "custom-folders" : `custom-folders:${ownerId}`;
+
+    return this.database.transaction(
+      "rw",
+      this.database.notes,
+      this.database.outbox,
+      this.database.metadata,
+      async () => {
+        await this.database.metadata.delete(foldersMetaKey);
         if (ownerId === null) {
           const notesDeleted = await this.database.notes
             .where("ownerKey")

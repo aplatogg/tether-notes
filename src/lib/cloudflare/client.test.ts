@@ -47,6 +47,10 @@ describe("CloudflareTetherClient", () => {
     const signOutRes = await client.auth.signOut({ scope: "others" });
     expect(signOutRes.error).toBeInstanceOf(Error);
     expect(signOutRes.error?.message).toBe("network down");
+
+    localStorage.removeItem("tether:cf:session");
+    const afterClear = await client.auth.getSession();
+    expect(afterClear.data.session).toBeNull();
   });
 
   it("persists session on signInWithPassword and sends Bearer token on pull", async () => {

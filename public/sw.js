@@ -1,4 +1,4 @@
-const STATIC_CACHE = "tether-static-v18";
+const STATIC_CACHE = "tether-static-v19";
 const APP_SHELL = ["/", "/mini", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -33,15 +33,15 @@ function bypassCache(request, url) {
 }
 
 async function cachedNavigationFallback(cache, parsed) {
-  const direct = await cache.match(parsed.pathname, { ignoreSearch: true });
+  const direct = await cache.match(parsed.pathname, { ignoreSearch: true, ignoreVary: true });
   if (direct) return direct;
   if (parsed.pathname === "/" || parsed.pathname === "") {
-    const rootShell = await cache.match("/");
+    const rootShell = await cache.match("/", { ignoreVary: true });
     if (rootShell) return rootShell;
   }
   return (
-    (await cache.match("/offline")) ||
-    (await cache.match("/")) ||
+    (await cache.match("/offline", { ignoreVary: true })) ||
+    (await cache.match("/", { ignoreVary: true })) ||
     new Response("Offline", {
       status: 503,
       headers: { "Content-Type": "text/plain; charset=utf-8" },
@@ -61,7 +61,7 @@ async function networkFirstNavigation(request, event) {
     }
     if (response.ok && !hasQuery) {
       const copy = response.clone();
-      event.waitUntil(cache.put(request, copy).catch(() => undefined));
+      event.waitUntil(cache.put(parsed.pathname, copy).catch(() => undefined));
     }
     return response;
   } catch {
@@ -73,6 +73,10 @@ async function networkFirstAsset(request, event) {
   const cache = await caches.open(STATIC_CACHE);
   try {
     const response = await fetch(request);
+    if (response.status >= 500) {
+      const cached = await cache.match(request);
+      if (cached) return cached;
+    }
     if (response.ok && response.type === "basic") {
       const copy = response.clone();
       event.waitUntil(cache.put(request, copy).catch(() => undefined));

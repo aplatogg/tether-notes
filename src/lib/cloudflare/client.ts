@@ -41,11 +41,15 @@ export function readCloudflareApiUrl(): string {
   return (configured || DEFAULT_TETHER_API_URL).replace(/\/+$/u, "");
 }
 
-function readStoredSession(): CloudflareSession | null {
-  if (typeof globalThis.localStorage === "undefined") return null;
+type StoredSessionRead =
+  | { readable: true; session: CloudflareSession | null }
+  | { readable: false };
+
+function readStoredSession(): StoredSessionRead {
+  if (typeof globalThis.localStorage === "undefined") return { readable: false };
   try {
     const raw = globalThis.localStorage.getItem(SESSION_STORAGE_KEY);
-    if (!raw) return null;
+    if (!raw) return { readable: true, session: null };
     const parsed = JSON.parse(raw) as Partial<CloudflareSession> | null;
     if (
       !parsed ||
@@ -54,30 +58,34 @@ function readStoredSession(): CloudflareSession | null {
       typeof parsed.user?.id !== "string" ||
       !parsed.user.id
     ) {
-      return null;
+      return { readable: true, session: null };
     }
     return {
-      access_token: parsed.access_token,
-      user: {
-        id: parsed.user.id,
-        email: typeof parsed.user.email === "string" ? parsed.user.email : undefined,
+      readable: true,
+      session: {
+        access_token: parsed.access_token,
+        user: {
+          id: parsed.user.id,
+          email: typeof parsed.user.email === "string" ? parsed.user.email : undefined,
+        },
       },
     };
   } catch {
-    return null;
+    return { readable: false };
   }
 }
 
-function writeStoredSession(session: CloudflareSession | null): void {
-  if (typeof globalThis.localStorage === "undefined") return;
+function writeStoredSession(session: CloudflareSession | null): boolean {
+  if (typeof globalThis.localStorage === "undefined") return false;
   try {
     if (!session) {
       globalThis.localStorage.removeItem(SESSION_STORAGE_KEY);
     } else {
       globalThis.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
     }
+    return true;
   } catch {
-    // ignore storage quota errors
+    return false;
   }
 }
 
@@ -88,21 +96,29 @@ export class CloudflareTetherClient {
   private storageListenerInstalled = false;
   private verifiedSessionToken: string | null = null;
   private memorySession: CloudflareSession | null = null;
+  private storageWriteFailed = false;
 
   constructor(baseUrl: string = readCloudflareApiUrl()) {
     this.baseUrl = baseUrl.replace(/\/+$/u, "");
     clearLegacyAuthTokens();
-    this.memorySession = readStoredSession();
+    const initial = readStoredSession();
+    this.memorySession = initial.readable ? initial.session : null;
     this.installStorageListener();
   }
 
   private getActiveSession(): CloudflareSession | null {
-    return readStoredSession() ?? this.memorySession;
+    const stored = readStoredSession();
+    if (stored.readable && !this.storageWriteFailed) {
+      this.memorySession = stored.session;
+      return stored.session;
+    }
+    return this.memorySession;
   }
 
   private setActiveSession(session: CloudflareSession | null): void {
     this.memorySession = session;
-    writeStoredSession(session);
+    const wrote = writeStoredSession(session);
+    this.storageWriteFailed = session !== null && !wrote;
   }
 
   private installStorageListener(): void {
@@ -111,9 +127,11 @@ export class CloudflareTetherClient {
     window.addEventListener("storage", (event) => {
       if (event.key !== SESSION_STORAGE_KEY && event.key !== null) return;
       this.verifiedSessionToken = null;
+      this.storageWriteFailed = false;
       const next = readStoredSession();
-      this.memorySession = next;
-      this.emitAuth(next ? "SIGNED_IN" : "SIGNED_OUT", next);
+      const session = next.readable ? next.session : null;
+      this.memorySession = session;
+      this.emitAuth(session ? "SIGNED_IN" : "SIGNED_OUT", session);
     });
   }
 

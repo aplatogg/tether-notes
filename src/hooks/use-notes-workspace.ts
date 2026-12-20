@@ -91,23 +91,31 @@ export function useNotesWorkspace(
   // events are applied in place. Local-only mode keeps using IndexedDB.
   const [serverNotes, setServerNotes] = useState<Note[] | null>(null);
 
-  const applyPulled = useEffectEvent((pulled: Note[], phase?: string) => {
+  const applyPulled = useEffectEvent((pulled: Note[], phase?: string, pendingCount?: number) => {
     setServerNotes((current) => {
       const merged = new Map(pulled.map((note) => [note.id, note]));
-      // The engine pulls before it pushes, so its snapshot can predate a local
-      // write made moments ago. Keep an unconfirmed local or optimistic row only
-      // if it is strictly newer than the server copy (or if the sync phase itself is "error").
-      for (const candidate of [...(current ?? []), ...(localNotes ?? [])]) {
-        if (candidate.syncStatus === "synced") continue;
-        const remote = merged.get(candidate.id);
-        if (
-          (phase === "error" && candidate.syncStatus === "error") ||
-          !remote ||
-          compareIsoTimestamps(candidate.updatedAt, remote.updatedAt) > 0
-        ) {
-          const prev = merged.get(candidate.id);
-          if (!prev || compareIsoTimestamps(candidate.updatedAt, prev.updatedAt) >= 0) {
-            merged.set(candidate.id, candidate);
+      // When synced with 0 pending outbox mutations, server snapshot is authoritative
+      // (avoids keeping fast-clock local rows stuck on "pending").
+      if (!(phase === "synced" && pendingCount === 0)) {
+        const failedIds = new Set<string>();
+        for (const candidate of [...(current ?? []), ...(localNotes ?? [])]) {
+          if (candidate.syncStatus === "synced") continue;
+          const remote = merged.get(candidate.id);
+          const isErrorRow = phase === "error" && candidate.syncStatus === "error";
+          if (
+            isErrorRow ||
+            !remote ||
+            compareIsoTimestamps(candidate.updatedAt, remote.updatedAt) > 0
+          ) {
+            const prev = merged.get(candidate.id);
+            const shouldReplace =
+              !prev ||
+              (isErrorRow && !failedIds.has(candidate.id)) ||
+              compareIsoTimestamps(candidate.updatedAt, prev.updatedAt) >= 0;
+            if (shouldReplace) {
+              merged.set(candidate.id, candidate);
+              if (isErrorRow) failedIds.add(candidate.id);
+            }
           }
         }
       }
@@ -202,7 +210,7 @@ export function useNotesWorkspace(
       if (next.phase === "synced" || next.phase === "error" || next.phase === "local-only") {
         setSyncTick((tick) => tick + 1);
         const pulled = engine.getLastPull();
-        if (pulled) applyPulled(pulled, next.phase);
+        if (pulled) applyPulled(pulled, next.phase, next.pending);
       }
     });
     const handleFocus = () => void engine.sync();
@@ -347,12 +355,21 @@ async function saveNote(note: Note): Promise<Note> {
 
     for (const note of expired) {
       try {
-        if (adapter?.purge) await adapter.purge(note.id, { onlyTrashed: true });
+        if (adapter?.purge) {
+          const purged = await adapter.purge(note.id, { onlyTrashed: true });
+          if (purged === false) {
+            void engineRef.current?.sync();
+            continue;
+          }
+        }
         await repository.hardDelete(note.id);
         engineRef.current?.evictLocal(note.id);
         applyLocalRemove(note.id);
         removed += 1;
-      } catch {
+      } catch (err) {
+        if (err instanceof Error && /not-trashed|409/i.test(err.message)) {
+          void engineRef.current?.sync();
+        }
         // Keep the note when the remote purge fails so nothing is lost silently.
       }
     }

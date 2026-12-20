@@ -306,7 +306,15 @@ mod win_clipboard {
             let utf16: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
             let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
             let same_existing_text = read_global_bytes(CF_UNICODETEXT)
-                .map(|cur| cur == utf16_bytes)
+                .map(|cur| {
+                    let u16_units: Vec<u16> = cur
+                        .chunks_exact(2)
+                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                        .take_while(|&u| u != 0)
+                        .collect();
+                    let existing_str = String::from_utf16_lossy(&u16_units);
+                    existing_str.split_whitespace().eq(text.split_whitespace())
+                })
                 .unwrap_or(false);
             let existing_pm_html = if html.is_some() && cf_html != 0 && same_existing_text {
                 read_global_bytes(cf_html).filter(|bytes| {

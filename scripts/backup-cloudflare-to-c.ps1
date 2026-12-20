@@ -2,12 +2,23 @@
 # Backup Tether Notes (workspaces + personal + workspace notes) from Cloudflare Worker -> C:\Users\<User>\AppData\Local\com.tethernotes.app\backups\
 param(
   [Parameter(Mandatory = $true)][string]$Email,
-  [Parameter(Mandatory = $true)][string]$Password,
+  [string]$Password = $env:TETHER_PASSWORD,
   [string]$ApiUrl = "https://tether-api.halfeast-mail-d868ddc3.workers.dev"
 )
 
 $ErrorActionPreference = "Stop"
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 $base = $ApiUrl.TrimEnd("/")
+
+if (-not $Password) {
+  $sec = Read-Host -Prompt "Tether Notes Password" -AsSecureString
+  $bstr = [System.Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+  try {
+    $Password = [System.Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
+  } finally {
+    [System.Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
+  }
+}
 
 $authRes = Invoke-RestMethod -Method POST -Uri "$base/api/auth/signin" `
   -ContentType "application/json" `
@@ -33,37 +44,44 @@ try {
   }
 }
 
-$mappedWorkspaces = @(
-  @($wsRes.workspaces) | ForEach-Object {
-    [ordered]@{
-      id   = $_.workspace_id
-      name = $_.name
-      role = $_.role
+$mappedWorkspaces = @()
+if ($null -ne $wsRes.workspaces) {
+  $mappedWorkspaces = @(
+    @($wsRes.workspaces) | Where-Object { $null -ne $_ } | ForEach-Object {
+      [ordered]@{
+        id   = $_.workspace_id
+        name = $_.name
+        role = $_.role
+      }
     }
-  }
-)
+  )
+}
 
-$mappedNotes = @(
-  @($notesRes.ownRows) | ForEach-Object {
-    [ordered]@{
-      id          = $_.id
-      userId      = $_.user_id
-      title       = if ($null -ne $_.title) { [string]$_.title } else { "" }
-      body        = if ($null -ne $_.body) { [string]$_.body } else { "" }
-      tags        = @($_.tags)
-      isPinned    = [bool]$_.is_pinned
-      isArchived  = [bool]$_.is_archived
-      lockHash    = $_.lock_hash
-      reminderAt  = $_.reminder_at
-      folder      = if ($null -ne $_.folder) { [string]$_.folder } else { "" }
-      workspaceId = $_.workspace_id
-      deletedAt   = $_.deleted_at
-      createdAt   = $_.created_at
-      updatedAt   = $_.updated_at
-      syncStatus  = "synced"
+$mappedNotes = @()
+if ($null -ne $notesRes.ownRows) {
+  $mappedNotes = @(
+    @($notesRes.ownRows) | Where-Object { $null -ne $_ -and $_.id } | ForEach-Object {
+      $tagList = if ($null -ne $_.tags) { @($_.tags) } else { @() }
+      [ordered]@{
+        id          = $_.id
+        userId      = $_.user_id
+        title       = if ($null -ne $_.title) { [string]$_.title } else { "" }
+        body        = if ($null -ne $_.body) { [string]$_.body } else { "" }
+        tags        = $tagList
+        isPinned    = [bool]$_.is_pinned
+        isArchived  = [bool]$_.is_archived
+        lockHash    = $_.lock_hash
+        reminderAt  = $_.reminder_at
+        folder      = if ($null -ne $_.folder) { [string]$_.folder } else { "" }
+        workspaceId = $_.workspace_id
+        deletedAt   = $_.deleted_at
+        createdAt   = $_.created_at
+        updatedAt   = $_.updated_at
+        syncStatus  = "synced"
+      }
     }
-  }
-)
+  )
+}
 
 $backupDir = Join-Path $env:LOCALAPPDATA "com.tethernotes.app\backups"
 if (-not (Test-Path $backupDir)) {

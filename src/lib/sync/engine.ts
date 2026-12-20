@@ -1,5 +1,4 @@
 import type { NotesRepository } from "@/lib/db/repository";
-import { compareIsoTimestamps } from "@/lib/notes/model";
 import type { Note } from "@/lib/notes/types";
 
 export type SyncPhase =
@@ -25,7 +24,7 @@ export interface SyncAdapter {
   upsert(note: Note): Promise<Note | void>;
   softDelete(note: Note): Promise<Note | void>;
   /** Permanent removal, used by the 30-day trash. */
-  purge?(noteId: string, options?: { onlyTrashed?: boolean }): Promise<void>;
+  purge?(noteId: string, options?: { onlyTrashed?: boolean }): Promise<boolean | void>;
   subscribe?: (
     userId: string,
     onRemoteNote: (note: Note) => void | Promise<void>,
@@ -198,10 +197,18 @@ async stop(): Promise<void> {
                 ? { ...note, sharedFor: this.userId }
                 : note;
             const mergeResult = await this.repository.mergeRemote(tagged);
-            await this.refreshPendingState();
             if (mergeResult === "applied") {
+              if (this.lastPull) {
+                const idx = this.lastPull.findIndex((item) => item.id === tagged.id);
+                if (idx >= 0) {
+                  this.lastPull[idx] = tagged;
+                } else {
+                  this.lastPull.push(tagged);
+                }
+              }
               for (const listener of this.remoteListeners) listener({ type: "note", note: tagged });
             }
+            await this.refreshPendingState();
           },
           (error) => {
             if (this.stopping || this.stopped) return;
@@ -230,10 +237,13 @@ async stop(): Promise<void> {
             // A remote hard delete (e.g. trash purge on another device): atomically
             // drop the local row too, unless a local mutation is pending for it.
             const deleted = await this.repository.applyRemoteHardDelete(noteId);
-            await this.refreshPendingState();
             if (deleted) {
+              if (this.lastPull) {
+                this.lastPull = this.lastPull.filter((item) => item.id !== noteId);
+              }
               for (const listener of this.remoteListeners) listener({ type: "delete", noteId });
             }
+            await this.refreshPendingState();
           },
           () => {
             if (this.stopping || !this.active) return;
@@ -477,21 +487,18 @@ async stop(): Promise<void> {
             ? await this.adapter.softDelete(mutation.payload)
             : await this.adapter.upsert(mutation.payload);
 
-        const removed = await this.repository.removeMutation(
+        const taggedServerNote =
+          serverNote && serverNote.workspaceId && serverNote.userId !== this.userId
+            ? { ...serverNote, sharedFor: this.userId }
+            : serverNote;
+
+        const completion = await this.repository.completeMutation(
           mutation.noteId,
           mutation.operationId,
+          taggedServerNote ?? undefined,
         );
 
-        if (
-          removed &&
-          serverNote &&
-          compareIsoTimestamps(serverNote.updatedAt, mutation.payload.updatedAt) !== 0
-        ) {
-          const taggedServerNote =
-            serverNote.workspaceId && serverNote.userId !== this.userId
-              ? { ...serverNote, sharedFor: this.userId }
-              : serverNote;
-          await this.repository.applyRemoteUpsert(taggedServerNote);
+        if (completion === "applied-server" && taggedServerNote) {
           for (const listener of this.remoteListeners) {
             listener({ type: "note", note: taggedServerNote });
           }
@@ -517,26 +524,33 @@ async stop(): Promise<void> {
           if (mutation.payload.userId === this.userId) {
             // Workspace was deleted or user left it: rescue own note as personal.
             try {
-              const rescuedPayload: Note = { ...mutation.payload, workspaceId: null };
+              const prevMs = Date.parse(mutation.payload.updatedAt);
+              const bumpedMs = Math.max(Date.now(), Number.isFinite(prevMs) ? prevMs + 1 : Date.now());
+              const rescuedPayload: Note = {
+                ...mutation.payload,
+                workspaceId: null,
+                updatedAt: new Date(bumpedMs).toISOString(),
+              };
               const serverNote =
                 mutation.kind === "delete"
                   ? await this.adapter.softDelete(rescuedPayload)
                   : await this.adapter.upsert(rescuedPayload);
-              await this.repository.removeMutation(mutation.noteId, mutation.operationId);
-              if (serverNote) {
-                const mergeResult = await this.repository.mergeRemote(serverNote);
-                if (mergeResult === "applied") {
-                  if (this.lastPull) {
-                    const idx = this.lastPull.findIndex((item) => item.id === serverNote.id);
-                    if (idx >= 0) {
-                      this.lastPull[idx] = serverNote;
-                    } else {
-                      this.lastPull.push(serverNote);
-                    }
+              const rescueCompletion = await this.repository.completeMutation(
+                mutation.noteId,
+                mutation.operationId,
+                serverNote ?? undefined,
+              );
+              if (rescueCompletion !== "skipped" && serverNote) {
+                if (this.lastPull) {
+                  const idx = this.lastPull.findIndex((item) => item.id === serverNote.id);
+                  if (idx >= 0) {
+                    this.lastPull[idx] = serverNote;
+                  } else {
+                    this.lastPull.push(serverNote);
                   }
-                  for (const listener of this.remoteListeners) {
-                    listener({ type: "note", note: serverNote });
-                  }
+                }
+                for (const listener of this.remoteListeners) {
+                  listener({ type: "note", note: serverNote });
                 }
               }
               continue;
@@ -571,6 +585,7 @@ async stop(): Promise<void> {
 
   private async refreshPendingState(): Promise<void> {
     const pending = (await this.repository.listOutbox(this.userId)).length;
+    if (pending === this.state.pending) return;
     this.setState({ ...this.state, pending });
   }
 

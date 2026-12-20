@@ -524,14 +524,21 @@ export function AttachmentsPanel({
 
   async function handleRemove(attachment: NoteAttachment) {
     if (!client) return;
+    const targetNoteId = note.id;
     setBusy(true);
     try {
       await removeAttachment(client, attachment);
-      setAttachments((current) => current.filter((row) => row.id !== attachment.id));
+      if (activeNoteIdRef.current === targetNoteId) {
+        setAttachments((current) => current.filter((row) => row.id !== attachment.id));
+      }
     } catch (cause) {
-      setError(cause instanceof Error ? cause.message : String(cause));
+      if (activeNoteIdRef.current === targetNoteId) {
+        setError(cause instanceof Error ? cause.message : String(cause));
+      }
     } finally {
-      setBusy(false);
+      if (activeNoteIdRef.current === targetNoteId) {
+        setBusy(false);
+      }
     }
   }
 
