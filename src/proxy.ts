@@ -39,12 +39,12 @@ export function proxy(request: NextRequest) {
     "style-src 'self' 'unsafe-inline'",
     // Attachment previews and voice notes load from private signed URLs on the
     // backend origin; arbitrary third-party tracking pixel hosts remain blocked.
-    "img-src 'self' data: blob: https://*.supabase.co https://tether-api.halfeast-mail-d868ddc3.workers.dev",
-    "media-src 'self' data: blob: https://*.supabase.co https://tether-api.halfeast-mail-d868ddc3.workers.dev",
+    "img-src 'self' data: blob: https://tether-api.halfeast-mail-d868ddc3.workers.dev",
+    "media-src 'self' data: blob: https://tether-api.halfeast-mail-d868ddc3.workers.dev",
     "font-src 'self' data:",
     // BYOK AI summary posts to the user's own OpenAI-compatible endpoint, so any
     // https origin (or local loopback Ollama/LM Studio) must be allowed.
-    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co",
+    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "object-src 'none'",

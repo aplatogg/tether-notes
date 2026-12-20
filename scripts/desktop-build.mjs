@@ -57,6 +57,11 @@ for (const file of htmlFiles) {
   }
 }
 
+const apiOrigin = (
+  process.env.NEXT_PUBLIC_TETHER_API_URL ||
+  "https://tether-api.halfeast-mail-d868ddc3.workers.dev"
+).replace(/\/+$/u, "");
+
 const tauriConfPath = join(root, "src-tauri", "tauri.conf.json");
 if (existsSync(tauriConfPath) && scriptHashes.size > 0) {
   const conf = JSON.parse(readFileSync(tauriConfPath, "utf8"));
@@ -65,10 +70,10 @@ if (existsSync(tauriConfPath) && scriptHashes.size > 0) {
     "default-src 'self'",
     `script-src 'self' ${hashList}`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: https://*.supabase.co",
-    "media-src 'self' data: blob: https://*.supabase.co",
+    `img-src 'self' data: blob: ${apiOrigin}`,
+    `media-src 'self' data: blob: ${apiOrigin}`,
     "font-src 'self' data:",
-    "connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co",
+    "connect-src 'self' ipc: http://ipc.localhost https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "object-src 'none'",
@@ -86,10 +91,10 @@ if (process.env.ANDROID_STATIC_CSP === "1" && scriptHashes.size > 0) {
     "default-src 'self'",
     `script-src 'self' ${hashList}`,
     "style-src 'self' 'unsafe-inline'",
-    "img-src 'self' data: blob: https://*.supabase.co",
-    "media-src 'self' data: blob: https://*.supabase.co",
+    `img-src 'self' data: blob: ${apiOrigin}`,
+    `media-src 'self' data: blob: ${apiOrigin}`,
     "font-src 'self' data:",
-    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:* wss://*.supabase.co",
+    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "object-src 'none'",

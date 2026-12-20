@@ -3,6 +3,24 @@ export const DEFAULT_TETHER_API_URL =
 
 const SESSION_STORAGE_KEY = "tether:cf:session";
 
+function clearLegacySupabaseTokens(): void {
+  if (typeof globalThis.localStorage === "undefined") return;
+  try {
+    const toRemove: string[] = [];
+    for (let i = 0; i < globalThis.localStorage.length; i += 1) {
+      const k = globalThis.localStorage.key(i);
+      if (k && /^sb-.*-auth-token/i.test(k)) {
+        toRemove.push(k);
+      }
+    }
+    for (const k of toRemove) {
+      globalThis.localStorage.removeItem(k);
+    }
+  } catch {
+    // ignore storage access errors
+  }
+}
+
 export interface CloudflareUser {
   id: string;
   email?: string;
@@ -67,9 +85,22 @@ export class CloudflareTetherClient {
   readonly isCloudflareClient = true;
   readonly baseUrl: string;
   private listeners = new Set<AuthChangeCallback>();
+  private storageListenerInstalled = false;
 
   constructor(baseUrl: string = readCloudflareApiUrl()) {
     this.baseUrl = baseUrl.replace(/\/+$/u, "");
+    clearLegacySupabaseTokens();
+    this.installStorageListener();
+  }
+
+  private installStorageListener(): void {
+    if (this.storageListenerInstalled || typeof window === "undefined") return;
+    this.storageListenerInstalled = true;
+    window.addEventListener("storage", (event) => {
+      if (event.key !== SESSION_STORAGE_KEY) return;
+      const next = readStoredSession();
+      this.emitAuth(next ? "SIGNED_IN" : "SIGNED_OUT", next);
+    });
   }
 
   private emitAuth(
@@ -224,15 +255,25 @@ export class CloudflareTetherClient {
       error: Error | null;
     }> => {
       const session = readStoredSession();
-      if (options?.scope !== "local" && session?.access_token) {
+      const scope = options?.scope ?? "global";
+      if (scope !== "local" && session?.access_token) {
         try {
-          await this.request("/api/auth/signout", { method: "POST" }, true);
+          await this.request(
+            "/api/auth/signout",
+            {
+              method: "POST",
+              body: JSON.stringify({ scope }),
+            },
+            true,
+          );
         } catch {
           // ignore network errors on remote signout
         }
       }
-      writeStoredSession(null);
-      this.emitAuth("SIGNED_OUT", null);
+      if (scope !== "others") {
+        writeStoredSession(null);
+        this.emitAuth("SIGNED_OUT", null);
+      }
       return { error: null };
     },
   };

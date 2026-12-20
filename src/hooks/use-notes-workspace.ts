@@ -94,10 +94,15 @@ export function useNotesWorkspace(
     setServerNotes(() => {
       const merged = new Map(pulled.map((note) => [note.id, note]));
       // The engine pulls before it pushes, so its snapshot can predate a local
-      // write made moments ago. Unconfirmed local rows win until the server
-      // confirms them, otherwise a freshly trashed note flickers back to live.
+      // write made moments ago. Keep an unconfirmed local row only if it is
+      // strictly newer than the server copy (so a stale Dexie closure cannot
+      // overwrite a just-synced server row with old "pending"/"error" status).
       for (const local of localNotes ?? []) {
-        if (local.syncStatus !== "synced") merged.set(local.id, local);
+        if (local.syncStatus === "synced") continue;
+        const remote = merged.get(local.id);
+        if (!remote || new Date(local.updatedAt).getTime() > new Date(remote.updatedAt).getTime()) {
+          merged.set(local.id, local);
+        }
       }
       return [...merged.values()].sort(
         (a, b) => new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime(),

@@ -526,7 +526,7 @@ export function NoteEditor({
 
     const client = safeGetSupabaseClient();
     if (!client) {
-      setShareError("Sharing needs the Supabase configuration.");
+      setShareError("Sharing needs the sync API configuration.");
       return;
     }
 
@@ -559,7 +559,7 @@ export function NoteEditor({
 
     const client = safeGetSupabaseClient();
     if (!client) {
-      setShareError("Sharing needs the Supabase configuration.");
+      setShareError("Sharing needs the sync API configuration.");
       return;
     }
 

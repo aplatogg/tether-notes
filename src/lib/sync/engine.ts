@@ -19,6 +19,8 @@ export interface SyncEngineState {
 }
 
 export interface SyncAdapter {
+  /** When true, adapter.subscribe() handles periodic lightweight digest checks. */
+  managesOwnPolling?: boolean;
   pull(userId: string): Promise<Note[]>;
   upsert(note: Note): Promise<Note | void>;
   softDelete(note: Note): Promise<Note | void>;
@@ -276,6 +278,7 @@ async stop(): Promise<void> {
 
   private startPolling(): void {
     if (this.pollIntervalMs <= 0 || this.pollTimer !== null) return;
+    if (this.adapter?.managesOwnPolling && this.adapter?.subscribe) return;
     this.pollTimer = globalThis.setInterval(() => {
       // Skip while offline, while hidden (focus/visibility handlers cover the
       // return), or while a sync is already in flight; sync() is idempotent.
@@ -463,7 +466,7 @@ async stop(): Promise<void> {
       } catch (error) {
         const detail = errorMessage(error);
         const isWorkspaceOrRlsRejection =
-          /row-level security|must be a workspace member|foreign key constraint|note owner must be|note ownership is immutable/i.test(
+          /row-level security|must be a workspace member|not a member of target workspace|you cannot edit this note|you cannot delete this note|cannot reassign note author|cannot create note for another user|only the note owner can lock or move|foreign key constraint|note owner must be|note ownership is immutable/i.test(
             detail,
           );
         if (isWorkspaceOrRlsRejection && mutation.payload.workspaceId) {

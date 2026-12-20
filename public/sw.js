@@ -1,4 +1,4 @@
-const STATIC_CACHE = "tether-static-v11";
+const STATIC_CACHE = "tether-static-v12";
 const APP_SHELL = ["/", "/mini", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {
@@ -28,12 +28,7 @@ function bypassCache(request, url) {
     url.pathname === "/sw.js" ||
     url.pathname === "/s" ||
     url.pathname.startsWith("/s/") ||
-    url.pathname.startsWith("/api/") ||
-    url.pathname.startsWith("/rest/v1/") ||
-    url.pathname.startsWith("/auth/v1/") ||
-    url.pathname.startsWith("/realtime/v1/") ||
-    url.pathname.startsWith("/storage/v1/") ||
-    url.pathname.startsWith("/functions/v1/")
+    url.pathname.startsWith("/api/")
   );
 }
 

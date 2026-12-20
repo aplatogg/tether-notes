@@ -21,22 +21,22 @@ export default function PrivacyPage() {
 
         <p>
           Tether Notes is local-first: your notes live in your device&apos;s IndexedDB and sync
-          through Supabase only when you sign in. We run no analytics, no ads, and no third-party
-          trackers.
+          through Cloudflare Workers &amp; D1 only when you sign in. We run no analytics, no ads,
+          and no third-party trackers.
         </p>
 
         <h2>What we store &amp; where it lives</h2>
         <ul>
           <li>
-            <strong>Account:</strong> email + password hash, managed by Supabase Auth. Passwords
-            are never stored or visible in plain text.
+            <strong>Account:</strong> email + PBKDF2-SHA256 password hash, stored in Cloudflare D1.
+            Passwords are never stored or visible in plain text.
           </li>
           <li>
-            <strong>Notes &amp; PIN encryption:</strong> note rows sync to Supabase under
-            PostgreSQL row-level security. When you lock a note with a PIN, its body is encrypted
-            client-side with PBKDF2-SHA256 (600,000 iterations) and AES-256-GCM before leaving
-            your device; note titles and tags remain unencrypted so you can identify notes in your
-            list.
+            <strong>Notes &amp; PIN encryption:</strong> note rows sync to Cloudflare D1 (SQLite)
+            with per-user &amp; workspace access checks. When you lock a note with a PIN, its body
+            is encrypted client-side with PBKDF2-SHA256 (600,000 iterations) and AES-256-GCM before
+            leaving your device; note titles and tags remain unencrypted so you can identify notes
+            in your list.
           </li>
           <li>
             <strong>Sharing &amp; workspaces:</strong> notes stay private unless you explicitly
@@ -49,8 +49,8 @@ export default function PrivacyPage() {
             <strong>Inline media &amp; attachments:</strong> small inline images, sketches, PDFs,
             and voice clips inserted directly into the editor are stored inside the note body
             (and encrypted with it when PIN-locked). Larger files uploaded through the Attachments
-            panel are stored in a private Supabase Storage bucket (25 MB max per file) and served
-            via short-lived signed URLs.
+            panel are stored privately in Cloudflare Workers KV (25 MB max per file) and served
+            via short-lived HMAC-signed URLs.
           </li>
           <li>
             <strong>Windows local auto-backup:</strong> on the Windows desktop app (and Chromium

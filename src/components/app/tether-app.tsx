@@ -533,7 +533,14 @@ function NotesWorkspace({
   // Live-refresh the workspace list + invite inbox when our membership rows change
   // (invited / accepted / removed), so an already-open session sees it without reload.
   useEffect(() => {
-    if (!client || !userId || isCloudflareClient(client)) return;
+    if (!client || !userId) return;
+    if (isCloudflareClient(client)) {
+      const onWsChanged = () => void refreshWorkspaces();
+      window.addEventListener("tether:workspaces-changed", onWsChanged);
+      return () => {
+        window.removeEventListener("tether:workspaces-changed", onWsChanged);
+      };
+    }
     const channel = client
       .channel(`workspace-list:${userId}:${globalThis.crypto.randomUUID()}`)
       .on(
@@ -560,6 +567,7 @@ function NotesWorkspace({
       await acceptWorkspaceInvite(client, invite.workspaceId);
       await refreshWorkspaces();
       handleWorkspaceSelect(invite.workspaceId);
+      void workspace.retrySync();
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     }
@@ -2191,7 +2199,7 @@ function resolveBrowserClient(): { client: SupabaseClient | null; error: string 
   } catch (error) {
     return {
       client: null,
-      error: `Supabase configuration is invalid, so Tether Notes is running locally. ${
+      error: `Sync API configuration is invalid, so Tether Notes is running locally. ${
         error instanceof Error ? error.message : String(error)
       }`,
     };

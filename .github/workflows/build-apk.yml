@@ -40,8 +40,7 @@ jobs:
         env:
           TAURI_BUILD: "1"
           ANDROID_STATIC_CSP: "1"
-          NEXT_PUBLIC_SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
-          NEXT_PUBLIC_SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+          NEXT_PUBLIC_TETHER_API_URL: ${{ vars.NEXT_PUBLIC_TETHER_API_URL || 'https://tether-api.halfeast-mail-d868ddc3.workers.dev' }}
         run: node scripts/desktop-build.mjs
 
       - name: Sync Capacitor Android

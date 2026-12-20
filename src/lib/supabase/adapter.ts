@@ -323,7 +323,16 @@ interface CloudflarePullResponse {
   };
 }
 
+interface CloudflareDigestResponse {
+  notes: Array<{ id: string; updated_at: string }>;
+  wsCount?: number;
+  inviteCount?: number;
+  wsHash?: string;
+}
+
 function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapter {
+  const knownUpdatedAt = new Map<string, string>();
+
   const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
     const res = await client.request<CloudflarePullResponse>("/api/notes", {
       method: "GET",
@@ -336,10 +345,17 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
         (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name]),
       ),
     };
-    return combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+    const notes = combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+    knownUpdatedAt.clear();
+    for (const n of notes) {
+      knownUpdatedAt.set(n.id, n.updatedAt);
+    }
+    return notes;
   };
 
   return {
+    managesOwnPolling: true,
+
     async pull(userId) {
       return pullCloudflareNotes(userId);
     },
@@ -353,7 +369,9 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
         },
       );
       if (res?.note && note.userId) {
-        return remoteRowToNote(res.note, note.userId);
+        const saved = remoteRowToNote(res.note, note.userId);
+        knownUpdatedAt.set(saved.id, saved.updatedAt);
+        return saved;
       }
     },
 
@@ -366,7 +384,9 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
         },
       );
       if (res?.note && note.userId) {
-        return remoteRowToNote(res.note, note.userId);
+        const saved = remoteRowToNote(res.note, note.userId);
+        knownUpdatedAt.set(saved.id, saved.updatedAt);
+        return saved;
       }
     },
 
@@ -374,24 +394,38 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
       await client.request(`/api/notes/${encodeURIComponent(noteId)}`, {
         method: "DELETE",
       });
+      knownUpdatedAt.delete(noteId);
     },
 
-    subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
+    async subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
       let stopped = false;
-      const knownUpdatedAt = new Map<string, string>();
-      let lastWsCount: number | null = null;
-      let lastInviteCount: number | null = null;
+      let lastWsSignature: string | null = null;
+      let consecutiveErrors = 0;
+
+      try {
+        const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+          method: "GET",
+        });
+        if (!stopped) {
+          for (const item of initial.notes ?? []) {
+            knownUpdatedAt.set(item.id, item.updated_at);
+          }
+          lastWsSignature =
+            initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
+        }
+      } catch {
+        // Proceed; first poll will seed state.
+      }
 
       const poll = async () => {
         if (stopped) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         try {
-          const digest = await client.request<{
-            notes: Array<{ id: string; updated_at: string }>;
-            wsCount?: number;
-            inviteCount?: number;
-          }>("/api/notes/digest", { method: "GET" });
+          const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+            method: "GET",
+          });
           if (stopped) return;
+          consecutiveErrors = 0;
 
           const digestEntries = digest.notes ?? [];
           const nextIds = new Set<string>();
@@ -414,28 +448,24 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
             const notes = await pullCloudflareNotes(userId);
             if (stopped) return;
             for (const n of notes) {
-              const prevTs = knownUpdatedAt.get(n.id);
-              if (prevTs !== n.updatedAt) {
-                knownUpdatedAt.set(n.id, n.updatedAt);
-                if (prevTs !== undefined || digestEntries.some((d) => d.id === n.id)) {
-                  void onRemoteNote(n);
-                }
-              }
+              void onRemoteNote(n);
             }
           }
 
-          const wsCount = Number(digest.wsCount ?? 0);
-          const inviteCount = Number(digest.inviteCount ?? 0);
-          if (
-            lastWsCount !== null &&
-            (wsCount !== lastWsCount || inviteCount !== lastInviteCount)
-          ) {
+          const nextWsSignature =
+            digest.wsHash ?? `${digest.wsCount ?? 0}:${digest.inviteCount ?? 0}`;
+          if (lastWsSignature !== null && nextWsSignature !== lastWsSignature) {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("tether:workspaces-changed"));
+            }
             void onWorkspaceChange?.();
           }
-          lastWsCount = wsCount;
-          lastInviteCount = inviteCount;
+          lastWsSignature = nextWsSignature;
         } catch (err) {
-          onError(err);
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3) {
+            onError(err);
+          }
         }
       };
 
@@ -449,20 +479,6 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
         window.addEventListener("focus", onFocus);
         window.addEventListener("online", onFocus);
       }
-      void client
-        .request<{
-          notes: Array<{ id: string; updated_at: string }>;
-          wsCount?: number;
-          inviteCount?: number;
-        }>("/api/notes/digest", { method: "GET" })
-        .then((digest) => {
-          for (const item of digest.notes ?? []) {
-            knownUpdatedAt.set(item.id, item.updated_at);
-          }
-          lastWsCount = Number(digest.wsCount ?? 0);
-          lastInviteCount = Number(digest.inviteCount ?? 0);
-        })
-        .catch(() => {});
 
       return async () => {
         stopped = true;
