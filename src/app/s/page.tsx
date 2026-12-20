@@ -5,8 +5,8 @@ import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { ArrowLeft, LoaderCircle, Lock } from "lucide-react";
 import { NoteBody } from "@/components/notes/note-body";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
-import { fetchSharedNote, type SharedNote } from "@/lib/supabase/share";
+import { getCloudflareBrowserClient } from "@/lib/cloudflare/client";
+import { fetchSharedNote, type SharedNote } from "@/lib/cloudflare/share";
 
 function SharedNoteView() {
   const params = useSearchParams();
@@ -29,7 +29,7 @@ function SharedNoteView() {
     }
 
     let active = true;
-    const client = getSupabaseBrowserClient();
+    const client = getCloudflareBrowserClient();
 
     if (!client) {
       queueMicrotask(() => {

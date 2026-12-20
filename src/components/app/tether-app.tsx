@@ -9,7 +9,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { createPortal } from "react-dom";
-import type { Session, SupabaseClient } from "@supabase/supabase-js";
+import type { CloudflareSession, CloudflareTetherClient } from "@/lib/cloudflare/client";
 import {
   Archive,
   Bell,
@@ -86,12 +86,11 @@ import {
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
 import { tagColor } from "@/lib/notes/tags";
 import type { Note, NoteScope, NoteSortMode } from "@/lib/notes/types";
-import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
-import { isCloudflareClient } from "@/lib/cloudflare/client";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { createCloudflareSyncAdapter } from "@/lib/cloudflare/adapter";
+import { getCloudflareBrowserClient } from "@/lib/cloudflare/client";
 import { getNotesDatabase } from "@/lib/db/database";
 import { NotesRepository } from "@/lib/db/repository";
-import { setSharedNoteGroup, setShareAutogroup } from "@/lib/supabase/sharing";
+import { setSharedNoteGroup, setShareAutogroup } from "@/lib/cloudflare/sharing";
 import {
   acceptWorkspaceInvite,
   clearCachedWorkspaces,
@@ -111,7 +110,7 @@ import {
   type Workspace,
   type WorkspaceInvite,
   type WorkspaceMember,
-} from "@/lib/supabase/workspaces";
+} from "@/lib/cloudflare/workspaces";
 import type { SyncAdapter, SyncEngineState } from "@/lib/sync/engine";
 
 function Brand() {
@@ -193,7 +192,7 @@ interface WorkspaceProps {
   userId: string | null;
   email: string | null;
   adapter: SyncAdapter | null;
-  client: SupabaseClient | null;
+  client: CloudflareTetherClient | null;
   onSignOut?: () => Promise<void>;
   onDeleteAccount?: () => Promise<void>;
   onSignIn?: () => void;
@@ -530,32 +529,13 @@ function NotesWorkspace({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, userId, workspace.syncState.phase, displayedWorkspaces]);
 
-  // Live-refresh the workspace list + invite inbox when our membership rows change
-  // (invited / accepted / removed), so an already-open session sees it without reload.
+  // Live-refresh the workspace list + invite inbox when our membership rows change.
   useEffect(() => {
     if (!client || !userId) return;
-    if (isCloudflareClient(client)) {
-      const onWsChanged = () => void refreshWorkspaces();
-      window.addEventListener("tether:workspaces-changed", onWsChanged);
-      return () => {
-        window.removeEventListener("tether:workspaces-changed", onWsChanged);
-      };
-    }
-    const channel = client
-      .channel(`workspace-list:${userId}:${globalThis.crypto.randomUUID()}`)
-      .on(
-        "postgres_changes",
-        {
-          event: "*",
-          schema: "public",
-          table: "workspace_members",
-          filter: `user_id=eq.${userId}`,
-        },
-        () => void refreshWorkspaces(),
-      )
-      .subscribe();
+    const onWsChanged = () => void refreshWorkspaces();
+    window.addEventListener("tether:workspaces-changed", onWsChanged);
     return () => {
-      void client.removeChannel(channel);
+      window.removeEventListener("tether:workspaces-changed", onWsChanged);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [client, userId]);
@@ -904,18 +884,10 @@ async function handleDeleteForever() {
     const targetId = activeDraft.id;
     try {
       if (client) {
-        if (isCloudflareClient(client)) {
-          await client.request(
-            `/api/notes/${encodeURIComponent(targetId)}/leave-shared`,
-            { method: "DELETE" },
-          );
-        } else {
-          const rpcRes = await client.rpc("leave_shared_note", { p_note_id: targetId });
-          if (rpcRes.error) {
-            const fallback = await client.from("note_grants").delete().eq("note_id", targetId);
-            if (fallback.error) throw fallback.error;
-          }
-        }
+        await client.request(
+          `/api/notes/${encodeURIComponent(targetId)}/leave-shared`,
+          { method: "DELETE" },
+        );
       }
       await workspace.leaveSharedLocal(targetId);
       draftRevision.current += 1;
@@ -2193,9 +2165,9 @@ async function handleDeleteForever() {
   );
 }
 
-function resolveBrowserClient(): { client: SupabaseClient | null; error: string | null } {
+function resolveBrowserClient(): { client: CloudflareTetherClient | null; error: string | null } {
   try {
-    return { client: getSupabaseBrowserClient(), error: null };
+    return { client: getCloudflareBrowserClient(), error: null };
   } catch (error) {
     return {
       client: null,
@@ -2241,14 +2213,14 @@ function CloudWorkspace({
   client,
   onUseLocalMode,
 }: {
-  client: SupabaseClient;
+  client: CloudflareTetherClient;
   onUseLocalMode: () => void;
 }) {
-  const [session, setSession] = useState<Session | null | undefined>(undefined);
+  const [session, setSession] = useState<CloudflareSession | null | undefined>(undefined);
   const [authError, setAuthError] = useState<string | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [useLocalMode, setUseLocalMode] = useState(false);
-  const adapter = useMemo(() => createSupabaseSyncAdapter(client), [client]);
+  const adapter = useMemo(() => createCloudflareSyncAdapter(client), [client]);
 
   useEffect(() => {
     let active = true;
@@ -2367,18 +2339,7 @@ function CloudWorkspace({
       }}
       onDeleteAccount={async () => {
         const currentUserId = session.user.id;
-        if (isCloudflareClient(client)) {
-          await client.request("/api/auth/account", { method: "DELETE" });
-        } else {
-          const { error } = await client.rpc("delete_my_account");
-          if (error) {
-            throw new Error(
-              error.message.includes("delete_my_account")
-                ? "Account deletion migration is not yet active on Supabase. Apply the v0.5.4 SQL migration first."
-                : error.message,
-            );
-          }
-        }
+        await client.request("/api/auth/account", { method: "DELETE" });
         clearAiConfig();
         clearPlainTextCache();
         clearCachedWorkspaces(currentUserId);

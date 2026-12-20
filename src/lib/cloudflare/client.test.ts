@@ -1,8 +1,7 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
-import type { SupabaseClient } from "@supabase/supabase-js";
 import { CloudflareTetherClient, isCloudflareClient } from "./client";
-import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
-import { listMyWorkspaces } from "@/lib/supabase/workspaces";
+import { createCloudflareSyncAdapter } from "./adapter";
+import { listMyWorkspaces } from "./workspaces";
 
 describe("CloudflareTetherClient", () => {
   beforeEach(() => {
@@ -62,12 +61,12 @@ describe("CloudflareTetherClient", () => {
     expect(signInRes.data.user?.id).toBe("d3771376-b6af-4630-8159-b8165d82056d");
     expect(events).toEqual(["SIGNED_IN"]);
 
-    const workspaces = await listMyWorkspaces(client as unknown as SupabaseClient);
+    const workspaces = await listMyWorkspaces(client);
     expect(workspaces).toEqual([
       { id: "90b40e54-7493-484e-b43c-bc61395c74de", name: "VPS HERMES", role: "owner" },
     ]);
 
-    const adapter = createSupabaseSyncAdapter(client as unknown as SupabaseClient);
+    const adapter = createCloudflareSyncAdapter(client);
     expect(adapter.managesOwnPolling).toBe(true);
     const notes = await adapter.pull("d3771376-b6af-4630-8159-b8165d82056d");
     expect(notes).toEqual([]);
@@ -138,7 +137,7 @@ describe("CloudflareTetherClient", () => {
     window.addEventListener("tether:workspaces-changed", wsEventSpy);
 
     const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
-    const adapter = createSupabaseSyncAdapter(client as unknown as SupabaseClient);
+    const adapter = createCloudflareSyncAdapter(client);
     const onRemoteNote = vi.fn();
     const onWorkspaceChange = vi.fn();
     const stop = await adapter.subscribe?.(
@@ -235,7 +234,7 @@ describe("CloudflareTetherClient", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
-    const adapter = createSupabaseSyncAdapter(client as unknown as SupabaseClient);
+    const adapter = createCloudflareSyncAdapter(client);
     const onRemoteNote = vi.fn();
     const stop = await adapter.subscribe?.(
       "d3771376-b6af-4630-8159-b8165d82056d",

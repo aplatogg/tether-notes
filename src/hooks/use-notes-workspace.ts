@@ -86,7 +86,7 @@ export function useNotesWorkspace(
     }
   }, [repository, userId, syncTick]);
 
-  // In Supabase mode the server is the display source of truth, but the data
+  // In cloud-sync mode the server is the display source of truth, but the data
   // comes from the sync engine's own pull (no second request) and realtime
   // events are applied in place. Local-only mode keeps using IndexedDB.
   const [serverNotes, setServerNotes] = useState<Note[] | null>(null);

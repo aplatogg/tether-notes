@@ -1,9 +1,12 @@
+import { getNotesDatabase } from "@/lib/db/database";
+
 export const DEFAULT_TETHER_API_URL =
   "https://tether-api.halfeast-mail-d868ddc3.workers.dev";
 
 const SESSION_STORAGE_KEY = "tether:cf:session";
+const IDB_OUTBOX_CLEAN_KEY = "tether:cf:idb_clean_v1";
 
-function clearLegacySupabaseTokens(): void {
+function clearLegacySupabaseArtifacts(): void {
   if (typeof globalThis.localStorage === "undefined") return;
   try {
     const toRemove: string[] = [];
@@ -15,6 +18,13 @@ function clearLegacySupabaseTokens(): void {
     }
     for (const k of toRemove) {
       globalThis.localStorage.removeItem(k);
+    }
+    if (!globalThis.localStorage.getItem(IDB_OUTBOX_CLEAN_KEY)) {
+      globalThis.localStorage.setItem(IDB_OUTBOX_CLEAN_KEY, "1");
+      const db = getNotesDatabase();
+      if (db) {
+        void db.outbox.clear().catch(() => {});
+      }
     }
   } catch {
     // ignore storage access errors
@@ -90,7 +100,7 @@ export class CloudflareTetherClient {
 
   constructor(baseUrl: string = readCloudflareApiUrl()) {
     this.baseUrl = baseUrl.replace(/\/+$/u, "");
-    clearLegacySupabaseTokens();
+    clearLegacySupabaseArtifacts();
     this.installStorageListener();
   }
 
@@ -321,4 +331,18 @@ export function isCloudflareClient(client: unknown): client is CloudflareTetherC
       typeof client === "object" &&
       (client as { isCloudflareClient?: unknown }).isCloudflareClient === true,
   );
+}
+
+let browserClient: CloudflareTetherClient | null | undefined;
+
+export function getCloudflareBrowserClient(): CloudflareTetherClient | null {
+  if (typeof window === "undefined") {
+    return null;
+  }
+  if (browserClient !== undefined) {
+    return browserClient;
+  }
+  const apiUrl = readCloudflareApiUrl();
+  browserClient = apiUrl ? new CloudflareTetherClient(apiUrl) : null;
+  return browserClient;
 }

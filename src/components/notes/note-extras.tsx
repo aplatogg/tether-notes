@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useId, useRef, useState } from "react";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type { CloudflareTetherClient } from "@/lib/cloudflare/client";
 import {
   Bell,
   BellOff,
@@ -25,7 +25,7 @@ import {
   removeAttachment,
   uploadAttachment,
   type NoteAttachment,
-} from "@/lib/supabase/attachments";
+} from "@/lib/cloudflare/attachments";
 import { loadAiConfig, saveAiConfig, summarizeText, type AiConfig } from "@/lib/ai/summary";
 import { notePlainText } from "@/lib/notes/export";
 import { normalizeTags } from "@/lib/notes/model";
@@ -339,7 +339,7 @@ export function AttachmentsPanel({
 }: {
   note: Note;
   currentUserId: string | null;
-  client: SupabaseClient | null;
+  client: CloudflareTetherClient | null;
   readOnly: boolean;
 }) {
   const [attachments, setAttachments] = useState<NoteAttachment[]>([]);

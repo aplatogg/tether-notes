@@ -1,0 +1,358 @@
+import { z } from "zod";
+import type { CloudflareTetherClient } from "@/lib/cloudflare/client";
+import type { Note } from "@/lib/notes/types";
+import type { SyncAdapter } from "@/lib/sync/engine";
+
+const timestampSchema = z.iso.datetime({ offset: true });
+
+export const MAX_NOTE_BODY_CHARS = 1_800_000;
+
+const remoteNoteSchema = z
+  .object({
+    id: z.uuid(),
+    user_id: z.uuid(),
+    title: z.string().max(500),
+    body: z.string().max(MAX_NOTE_BODY_CHARS),
+    tags: z.array(z.string().max(50)).max(20),
+    is_pinned: z.boolean(),
+    is_archived: z.boolean(),
+    lock_hash: z.string().max(256).nullable().optional(),
+    reminder_at: timestampSchema.nullable().optional(),
+    folder: z.string().max(60).optional(),
+    workspace_id: z.uuid().nullable().optional(),
+    deleted_at: timestampSchema.nullable(),
+    created_at: timestampSchema,
+    updated_at: timestampSchema,
+  })
+  .strict();
+
+export type RemoteNoteRow = z.infer<typeof remoteNoteSchema>;
+
+export function noteToRemoteRow(note: Note): RemoteNoteRow {
+  if (note.userId === null) {
+    throw new Error("Remote sync requires an authenticated user");
+  }
+
+  return remoteNoteSchema.parse({
+    id: note.id,
+    user_id: note.userId,
+    title: note.title,
+    body: note.body,
+    tags: [...note.tags],
+    is_pinned: note.isPinned,
+    is_archived: note.isArchived,
+    lock_hash: note.lockHash ?? null,
+    reminder_at: note.reminderAt ?? null,
+    folder: note.folder ?? "",
+    workspace_id: note.lockHash ? null : (note.workspaceId ?? null),
+    deleted_at: note.deletedAt,
+    created_at: note.createdAt,
+    updated_at: note.updatedAt,
+  });
+}
+
+export function remoteRowToNote(value: unknown, currentUserId?: string): Note {
+  const row = remoteNoteSchema.parse(value);
+  // Workspace notes owned by others are collaborative (read-write), not read-only shares.
+  const shared =
+    currentUserId !== undefined && row.user_id !== currentUserId && !row.workspace_id;
+
+  return {
+    id: row.id,
+    userId: row.user_id,
+    title: row.title,
+    body: row.body,
+    tags: [...row.tags],
+    isPinned: row.is_pinned,
+    isArchived: row.is_archived,
+    lockHash: row.lock_hash ?? null,
+    reminderAt: row.reminder_at ?? null,
+    folder: row.folder ?? "",
+    workspaceId: row.workspace_id ?? null,
+    deletedAt: row.deleted_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    syncStatus: "synced",
+    lastSyncError: undefined,
+    shared,
+    sharedFor: shared ? (currentUserId ?? null) : null,
+    ownerEmail: null,
+    shareGroup: null,
+  };
+}
+
+export function grantedRowToNote(value: unknown, currentUserId?: string): Note {
+  const row = z
+    .object({
+      id: z.uuid(),
+      user_id: z.uuid(),
+      title: z.string(),
+      body: z.string().nullable(),
+      tags: z.array(z.string()),
+      is_pinned: z.boolean(),
+      is_archived: z.boolean(),
+      is_locked: z.boolean(),
+      reminder_at: timestampSchema.nullable().optional(),
+      folder: z.string().optional(),
+      workspace_id: z.uuid().nullable().optional(),
+      deleted_at: timestampSchema.nullable(),
+      created_at: timestampSchema,
+      updated_at: timestampSchema,
+    })
+    .parse(value);
+
+  return {
+    id: row.id,
+    userId: row.user_id,
+    title: row.is_locked ? "" : row.title,
+    body: row.is_locked ? "" : (row.body ?? ""),
+    tags: [...row.tags],
+    isPinned: row.is_pinned,
+    isArchived: row.is_archived,
+    lockHash: row.is_locked ? "locked" : null,
+    reminderAt: row.reminder_at ?? null,
+    folder: row.folder ?? "",
+    workspaceId: row.workspace_id ?? null,
+    deletedAt: row.deleted_at,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    syncStatus: "synced",
+    lastSyncError: undefined,
+    shared: true,
+    sharedFor: currentUserId ?? null,
+    ownerEmail: null,
+    shareGroup: null,
+  };
+}
+
+export interface ShareMeta {
+  ownerEmailByNote: Map<string, string>;
+  groupByNote: Map<string, string>;
+}
+
+function applyShareMeta(note: Note, meta: ShareMeta): Note {
+  if (!note.shared) return note;
+  note.ownerEmail = meta.ownerEmailByNote.get(note.id) ?? null;
+  note.shareGroup = meta.groupByNote.get(note.id) ?? null;
+  return note;
+}
+
+function sanitizePulledRow(raw: unknown): unknown {
+  if (!raw || typeof raw !== "object") return raw;
+  const obj = raw as Record<string, unknown>;
+  return {
+    ...obj,
+    ...(typeof obj.title === "string" && obj.title.length > 500
+      ? { title: obj.title.slice(0, 500) }
+      : {}),
+    ...(typeof obj.folder === "string" && obj.folder.length > 60
+      ? { folder: obj.folder.slice(0, 60) }
+      : {}),
+    ...(Array.isArray(obj.tags)
+      ? {
+          tags: obj.tags
+            .slice(0, 20)
+            .map((t) => (typeof t === "string" && t.length > 50 ? t.slice(0, 50) : t)),
+        }
+      : {}),
+  };
+}
+
+export function combinePulledNotes(
+  ownRows: readonly unknown[],
+  grantedRows: readonly unknown[],
+  currentUserId: string,
+  meta: ShareMeta,
+): Note[] {
+  const ownIds = new Set((ownRows as Array<{ id: string }>).map((row) => row.id));
+  const own = (ownRows as readonly unknown[]).map((row) =>
+    applyShareMeta(remoteRowToNote(sanitizePulledRow(row), currentUserId), meta),
+  );
+  const granted = (grantedRows as readonly unknown[])
+    .filter((row) => !ownIds.has((row as { id: string }).id))
+    .map((row) => applyShareMeta(grantedRowToNote(row, currentUserId), meta));
+
+  return [...own, ...granted];
+}
+
+interface CloudflarePullResponse {
+  ownRows: unknown[];
+  grantedRows: unknown[];
+  shareMeta: {
+    owners: Array<{ note_id: string; owner_email: string }>;
+    groups: Array<{ note_id: string; group_name: string }>;
+  };
+}
+
+interface CloudflareDigestResponse {
+  notes: Array<{ id: string; updated_at: string }>;
+  wsCount?: number;
+  inviteCount?: number;
+  wsHash?: string;
+}
+
+export function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapter {
+  const knownUpdatedAt = new Map<string, string>();
+  let knownUserId: string | null = null;
+
+  const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
+    const res = await client.request<CloudflarePullResponse>("/api/notes", {
+      method: "GET",
+    });
+    const meta: ShareMeta = {
+      ownerEmailByNote: new Map(
+        (res.shareMeta?.owners ?? []).map((row) => [row.note_id, row.owner_email]),
+      ),
+      groupByNote: new Map(
+        (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name]),
+      ),
+    };
+    const notes = combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+    knownUserId = userId;
+    knownUpdatedAt.clear();
+    for (const n of notes) {
+      knownUpdatedAt.set(n.id, n.updatedAt);
+    }
+    return notes;
+  };
+
+  return {
+    managesOwnPolling: true,
+
+    async pull(userId) {
+      return pullCloudflareNotes(userId);
+    },
+
+    async upsert(note) {
+      const res = await client.request<{ note?: unknown }>(
+        `/api/notes/${encodeURIComponent(note.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(noteToRemoteRow(note)),
+        },
+      );
+      if (res?.note && note.userId) {
+        const saved = remoteRowToNote(res.note, note.userId);
+        knownUpdatedAt.set(saved.id, saved.updatedAt);
+        return saved;
+      }
+    },
+
+    async softDelete(note) {
+      const res = await client.request<{ note?: unknown }>(
+        `/api/notes/${encodeURIComponent(note.id)}/soft-delete`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(noteToRemoteRow(note)),
+        },
+      );
+      if (res?.note && note.userId) {
+        const saved = remoteRowToNote(res.note, note.userId);
+        knownUpdatedAt.set(saved.id, saved.updatedAt);
+        return saved;
+      }
+    },
+
+    async purge(noteId) {
+      await client.request(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: "DELETE",
+      });
+      knownUpdatedAt.delete(noteId);
+    },
+
+    async subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
+      let stopped = false;
+      let inFlight = false;
+      let lastWsSignature: string | null = null;
+      let consecutiveErrors = 0;
+
+      if (knownUserId !== userId) {
+        knownUserId = userId;
+        knownUpdatedAt.clear();
+      }
+
+      if (knownUpdatedAt.size === 0) {
+        try {
+          const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+            method: "GET",
+          });
+          if (!stopped) {
+            for (const item of initial.notes ?? []) {
+              knownUpdatedAt.set(item.id, item.updated_at);
+            }
+            lastWsSignature =
+              initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
+          }
+        } catch {
+          // Proceed; first poll will seed or diff state.
+        }
+      }
+
+      const poll = async () => {
+        if (stopped || inFlight) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        inFlight = true;
+        try {
+          const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+            method: "GET",
+          });
+          if (stopped) return;
+          consecutiveErrors = 0;
+
+          const digestEntries = digest.notes ?? [];
+          let hasChanges = digestEntries.length !== knownUpdatedAt.size;
+          if (!hasChanges) {
+            for (const item of digestEntries) {
+              if (knownUpdatedAt.get(item.id) !== item.updated_at) {
+                hasChanges = true;
+                break;
+              }
+            }
+          }
+
+          if (hasChanges) {
+            const prevKnown = new Map(knownUpdatedAt);
+            const notes = await pullCloudflareNotes(userId);
+            if (stopped) return;
+            for (const n of notes) {
+              if (prevKnown.get(n.id) !== n.updatedAt) {
+                await onRemoteNote(n);
+              }
+            }
+            for (const prevId of prevKnown.keys()) {
+              if (!knownUpdatedAt.has(prevId)) {
+                await onRemoteDelete?.(prevId);
+              }
+            }
+          }
+
+          const nextWsSignature =
+            digest.wsHash ?? `${digest.wsCount ?? 0}:${digest.inviteCount ?? 0}`;
+          if (lastWsSignature !== null && nextWsSignature !== lastWsSignature) {
+            if (typeof window !== "undefined") {
+              window.dispatchEvent(new CustomEvent("tether:workspaces-changed"));
+            }
+            void onWorkspaceChange?.();
+          }
+          lastWsSignature = nextWsSignature;
+        } catch (err) {
+          consecutiveErrors += 1;
+          if (consecutiveErrors >= 3) {
+            onError(err);
+          }
+        } finally {
+          inFlight = false;
+        }
+      };
+
+      const intervalId = globalThis.setInterval(() => {
+        void poll();
+      }, 30_000);
+
+      return async () => {
+        stopped = true;
+        globalThis.clearInterval(intervalId);
+      };
+    },
+  };
+}

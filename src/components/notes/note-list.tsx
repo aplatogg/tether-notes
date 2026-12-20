@@ -19,7 +19,7 @@ import { bodyToPlainText } from "@/lib/notes/rich";
 import { extractFirstThumbnail, groupNotesByTime } from "@/lib/notes/list-groups";
 import { displayTitle } from "@/lib/notes/model";
 import { tagColor } from "@/lib/notes/tags";
-import type { Workspace } from "@/lib/supabase/workspaces";
+import type { Workspace } from "@/lib/cloudflare/workspaces";
 import type { Note, NoteScope, NoteSortMode } from "@/lib/notes/types";
 
 interface NoteListProps {

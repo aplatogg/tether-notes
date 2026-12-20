@@ -21,7 +21,7 @@ import {
 import { displayTitle } from "@/lib/notes/model";
 import { bodyToPlainText } from "@/lib/notes/rich";
 import type { Note, NoteScope } from "@/lib/notes/types";
-import type { Workspace } from "@/lib/supabase/workspaces";
+import type { Workspace } from "@/lib/cloudflare/workspaces";
 
 export type ThemeMode = "light" | "dark" | "system";
 

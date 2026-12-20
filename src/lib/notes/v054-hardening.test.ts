@@ -10,7 +10,7 @@ import {
 } from "@/lib/notes/lock";
 import { compareIsoTimestamps, createDraftNote } from "@/lib/notes/model";
 import { isSafePdfHref, sanitizePdfDownloadName } from "@/lib/notes/rich";
-import { safeAttachmentMime } from "@/lib/supabase/attachments";
+import { safeAttachmentMime } from "@/lib/cloudflare/attachments";
 import { SyncEngine, type SyncAdapter } from "@/lib/sync/engine";
 
 describe("v0.5.4 security & sync hardening regressions", () => {

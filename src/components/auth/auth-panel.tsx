@@ -2,11 +2,11 @@
 
 import { useState, type FormEvent } from "react";
 import Link from "next/link";
-import type { SupabaseClient } from "@supabase/supabase-js";
+import type { CloudflareTetherClient } from "@/lib/cloudflare/client";
 import { ArrowRight, LoaderCircle } from "lucide-react";
 
 interface AuthPanelProps {
-  client: SupabaseClient;
+  client: CloudflareTetherClient;
   initialError?: string | null;
   onContinueLocal?: () => void;
 }

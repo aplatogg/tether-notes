@@ -44,12 +44,12 @@ import { countWords } from "@/lib/notes/rich";
 import { displayTitle } from "@/lib/notes/model";
 import { trashDaysLeft } from "@/lib/notes/trash";
 import type { Note } from "@/lib/notes/types";
-import type { Workspace } from "@/lib/supabase/workspaces";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import type { Workspace } from "@/lib/cloudflare/workspaces";
+import { getCloudflareBrowserClient } from "@/lib/cloudflare/client";
 
-function safeGetSupabaseClient() {
+function safeGetSyncClient() {
   try {
-    return getSupabaseBrowserClient();
+    return getCloudflareBrowserClient();
   } catch {
     return null;
   }
@@ -61,7 +61,7 @@ import {
   revokeNoteGrant,
   revokeShareLink,
   type NoteGrantEntry,
-} from "@/lib/supabase/share";
+} from "@/lib/cloudflare/share";
 
 interface NoteLinkTarget {
   id: string;
@@ -524,7 +524,7 @@ export function NoteEditor({
       return;
     }
 
-    const client = safeGetSupabaseClient();
+    const client = safeGetSyncClient();
     if (!client) {
       setShareError("Sharing needs the sync API configuration.");
       return;
@@ -534,7 +534,7 @@ export function NoteEditor({
     setShareError(null);
 
     try {
-      const token = await createShareLink(client, note.id, note.userId);
+      const token = await createShareLink(client, note.id);
       const origin =
         /^https?:\/\/(?:tauri\.localhost|app\.tethernotes\.local)$/i.test(window.location.origin) ||
         /^(?:tauri|capacitor):/i.test(window.location.origin)
@@ -557,7 +557,7 @@ export function NoteEditor({
       return;
     }
 
-    const client = safeGetSupabaseClient();
+    const client = safeGetSyncClient();
     if (!client) {
       setShareError("Sharing needs the sync API configuration.");
       return;
@@ -579,7 +579,7 @@ export function NoteEditor({
   async function addGrant() {
     if (!note || !grantEmail.trim()) return;
 
-    const client = safeGetSupabaseClient();
+    const client = safeGetSyncClient();
     if (!client) return;
 
     setGrantBusy(true);
@@ -599,7 +599,7 @@ export function NoteEditor({
   async function removeGrant(granteeId: string) {
     if (!note) return;
 
-    const client = safeGetSupabaseClient();
+    const client = safeGetSyncClient();
     if (!client) return;
 
     setGrantBusy(true);
@@ -858,7 +858,7 @@ export function NoteEditor({
               <button
                 type="button"
                 onClick={() => {
-                  const client = safeGetSupabaseClient();
+                  const client = safeGetSyncClient();
                   if (note && client) {
                     void revokeShareLink(client, note.id)
                       .then(() => setShare(null))
@@ -942,7 +942,7 @@ export function NoteEditor({
                 </div>
                 {extrasOpen ? (
                   <div className="editor-extras">
-                    <AttachmentsPanel note={note} currentUserId={currentUserId} client={safeGetSupabaseClient()} readOnly={readOnly || note.deletedAt !== null} />
+                    <AttachmentsPanel note={note} currentUserId={currentUserId} client={safeGetSyncClient()} readOnly={readOnly || note.deletedAt !== null} />
                     <AiSummaryPanel note={{ ...note, body: displayBody }} readOnly={readOnly} />
                   </div>
                 ) : null}

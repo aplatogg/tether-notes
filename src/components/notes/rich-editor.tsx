@@ -1336,7 +1336,7 @@ export function RichEditor({
       pendingExternalValueRef.current = null;
       return;
     }
-    if (editor.isFocused) {
+    if (editor.isFocused && hasLocalEditWhileFocusedRef.current) {
       pendingExternalValueRef.current = incoming;
       return;
     }

@@ -10,7 +10,7 @@ const BACKUP_PATH = process.argv[2] || "C:\\Users\\Administrator\\Downloads\\tet
 
 const OWNER_ID = "d3771376-b6af-4630-8159-b8165d82056d";
 const MEMBER_ID = "7a9d6574-d5ac-4753-aec9-494d52a2d3ae";
-const MIGRATION_SENTINEL = "__MIGRATE_FROM_SUPABASE__";
+const UNSET_PASSWORD_SENTINEL = "__LOCKED_UNSET__";
 
 async function d1Query(sql, params = []) {
   const res = await fetch(
@@ -40,14 +40,14 @@ async function main() {
 
   console.log(`Loaded backup: ${workspaces.length} workspaces, ${notes.length} notes`);
 
-  // 1. Seed users with migration sentinel (emails updated automatically on first login via Supabase bridge)
+  // 1. Seed users with unset password sentinel
   await d1Query(
     "INSERT OR IGNORE INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-    [OWNER_ID, `${OWNER_ID}@migrated.local`, MIGRATION_SENTINEL, now],
+    [OWNER_ID, `${OWNER_ID}@migrated.local`, UNSET_PASSWORD_SENTINEL, now],
   );
   await d1Query(
     "INSERT OR IGNORE INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-    [MEMBER_ID, `${MEMBER_ID}@migrated.local`, MIGRATION_SENTINEL, now],
+    [MEMBER_ID, `${MEMBER_ID}@migrated.local`, UNSET_PASSWORD_SENTINEL, now],
   );
 
   // 2. Seed workspaces & members

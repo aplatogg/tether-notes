@@ -1,15 +1,15 @@
 "use client";
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import type { Session, SupabaseClient } from "@supabase/supabase-js";
+import type { CloudflareSession, CloudflareTetherClient } from "@/lib/cloudflare/client";
 import { ArrowUpRight, Check, LoaderCircle } from "lucide-react";
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
 import { DEFAULT_GROUP, displayTitle } from "@/lib/notes/model";
 import { miniPrefillFromSearch } from "@/lib/notes/mini";
 import { bodyToPlainText, isHtmlBody } from "@/lib/notes/rich";
 import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
-import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
-import { getSupabaseBrowserClient } from "@/lib/supabase/client";
+import { createCloudflareSyncAdapter } from "@/lib/cloudflare/adapter";
+import { getCloudflareBrowserClient } from "@/lib/cloudflare/client";
 
 const isTauri = () =>
   typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -44,9 +44,9 @@ async function openMainWindow() {
   await hideWindow();
 }
 
-function MiniWorkspace({ userId, client }: { userId: string | null; client: SupabaseClient | null }) {
+function MiniWorkspace({ userId, client }: { userId: string | null; client: CloudflareTetherClient | null }) {
   const adapter = useMemo(
-    () => (client ? createSupabaseSyncAdapter(client) : null),
+    () => (client ? createCloudflareSyncAdapter(client) : null),
     [client],
   );
   const workspace = useNotesWorkspace(userId, adapter, { enableMirror: false });
@@ -220,14 +220,14 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Supa
 }
 
 export default function MiniPage() {
-  const [client, setClient] = useState<SupabaseClient | null | undefined>(undefined);
-  const [session, setSession] = useState<Session | null>(null);
+  const [client, setClient] = useState<CloudflareTetherClient | null | undefined>(undefined);
+  const [session, setSession] = useState<CloudflareSession | null>(null);
   const [sessionReady, setSessionReady] = useState(false);
 
   useEffect(() => installDesktopClipboardBridge(), []);
 
   useEffect(() => {
-    const activeClient = getSupabaseBrowserClient();
+    const activeClient = getCloudflareBrowserClient();
     // Client resolution is a browser-only external system, so it runs after mount.
     queueMicrotask(() => {
       setClient(activeClient);

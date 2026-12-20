@@ -1,4 +1,3 @@
-const MIGRATION_SENTINEL = "__MIGRATE_FROM_SUPABASE__";
 const MAX_NOTE_BODY_BYTES = 1_800_000;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
 const MAX_ATTACHMENTS_PER_NOTE = 25;
@@ -251,28 +250,6 @@ function serializeNoteRow(row) {
   };
 }
 
-async function verifySupabaseBridge(env, email, password) {
-  const baseUrl = (env.SUPABASE_AUTH_BRIDGE_URL || "").replace(/\/+$/u, "");
-  const anonKey = env.SUPABASE_AUTH_BRIDGE_ANON_KEY || "";
-  if (!baseUrl || !anonKey) return null;
-  try {
-    const res = await fetch(`${baseUrl}/auth/v1/token?grant_type=password`, {
-      method: "POST",
-      headers: {
-        apikey: anonKey,
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify({ email, password }),
-    });
-    if (!res.ok) return null;
-    const data = await res.json();
-    if (!data?.user?.id) return null;
-    return { id: String(data.user.id), email: String(data.user.email || email).toLowerCase() };
-  } catch {
-    return null;
-  }
-}
-
 async function isWorkspaceMember(env, workspaceId, userId) {
   if (!workspaceId) return false;
   const row = await env.DB.prepare(
@@ -518,62 +495,14 @@ export default {
           return errorJson(request, "Invalid login credentials", 401);
         }
 
-        let user = await env.DB.prepare("SELECT id, email, password_hash FROM users WHERE email = ?")
+        const user = await env.DB.prepare("SELECT id, email, password_hash FROM users WHERE email = ?")
           .bind(email)
           .first();
-        let authenticated = false;
-
-        if (user && user.password_hash !== MIGRATION_SENTINEL) {
-          authenticated = await verifyPassword(password, user.password_hash);
-        }
-
-        if (!authenticated) {
-          const hasSentinel = await env.DB.prepare(
-            "SELECT 1 AS ok FROM users WHERE password_hash = ? LIMIT 1",
-          )
-            .bind(MIGRATION_SENTINEL)
-            .first();
-
-          if (hasSentinel) {
-            const sbUser = await verifySupabaseBridge(env, email, password);
-            if (sbUser) {
-              const deleted = await env.DB.prepare("SELECT 1 AS ok FROM deleted_users WHERE id = ?")
-                .bind(sbUser.id)
-                .first();
-              const byId = deleted
-                ? null
-                : await env.DB.prepare("SELECT id, password_hash FROM users WHERE id = ?")
-                    .bind(sbUser.id)
-                    .first();
-
-              if (byId && byId.password_hash === MIGRATION_SENTINEL) {
-                const newHash = await hashPassword(password);
-                const squatter = await env.DB.prepare("SELECT id FROM users WHERE email = ? AND id != ?")
-                  .bind(sbUser.email, sbUser.id)
-                  .first();
-                if (squatter) {
-                  await env.DB.batch([
-                    env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(squatter.id),
-                    env.DB.prepare(
-                      "UPDATE users SET email = ?, password_hash = '__RECLAIMED__' WHERE id = ?",
-                    ).bind(`reclaimed-${squatter.id}@reclaimed.local`, squatter.id),
-                    env.DB.prepare(
-                      "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
-                    ).bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL),
-                  ]);
-                } else {
-                  await env.DB.prepare(
-                    "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
-                  )
-                    .bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL)
-                    .run();
-                }
-                user = { id: sbUser.id, email: sbUser.email };
-                authenticated = true;
-              }
-            }
-          }
-        }
+        const authenticated = Boolean(
+          user &&
+            user.password_hash.startsWith("pbkdf2:") &&
+            (await verifyPassword(password, user.password_hash)),
+        );
 
         if (!authenticated || !user) {
           return errorJson(request, "Invalid login credentials", 401);
