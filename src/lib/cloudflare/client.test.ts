@@ -256,7 +256,7 @@ describe("CloudflareTetherClient", () => {
     expect(JSON.parse(String((signOutCall?.[1] as RequestInit).body))).toEqual({ scope: "local" });
   });
 
-  it("verifies stored session in getSession() and clears revoked token on 401", async () => {
+  it("returns local session immediately in getSession() and clears revoked token in background", async () => {
     localStorage.setItem(
       "tether:cf:session",
       JSON.stringify({
@@ -265,22 +265,71 @@ describe("CloudflareTetherClient", () => {
       }),
     );
 
-    const fetchMock = vi
-      .fn()
-      .mockRejectedValueOnce(new TypeError("Network offline"))
-      .mockResolvedValueOnce({
-        ok: false,
-        status: 401,
-        json: async () => ({ error: "Authentication required" }),
-      });
+    const fetchMock = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: "Authentication required" }),
+    });
     vi.stubGlobal("fetch", fetchMock);
 
     const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
-    const offlineRes = await client.auth.getSession();
-    expect(offlineRes.data.session?.user.id).toBe("d3771376-b6af-4630-8159-b8165d82056d");
+    const events: string[] = [];
+    client.auth.onAuthStateChange((ev) => events.push(ev));
 
-    const revokedRes = await client.auth.getSession();
-    expect(revokedRes.data.session).toBeNull();
+    const immediateRes = await client.auth.getSession();
+    expect(immediateRes.data.session?.user.id).toBe("d3771376-b6af-4630-8159-b8165d82056d");
+
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(events).toContain("SIGNED_OUT");
     expect(localStorage.getItem("tether:cf:session")).toBeNull();
+  });
+
+  it("does not let a stale 401 wipe a newer session and handles storage clear (key: null)", async () => {
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-old-1234567890abcdef1234567890",
+        user: { id: "old-user", email: "old@example.com" },
+      }),
+    );
+
+    let resolveOldFetch: ((value: unknown) => void) | undefined;
+    const fetchMock = vi.fn().mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          resolveOldFetch = resolve;
+        }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
+    const events: string[] = [];
+    client.auth.onAuthStateChange((ev) => events.push(ev));
+
+    const pendingOldReq = client.request("/api/notes", { method: "GET" }).catch(() => "rejected");
+
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-new-1234567890abcdef1234567890",
+        user: { id: "new-user", email: "new@example.com" },
+      }),
+    );
+
+    resolveOldFetch?.({
+      ok: false,
+      status: 401,
+      json: async () => ({ error: "Expired" }),
+    });
+    await pendingOldReq;
+
+    const current = JSON.parse(localStorage.getItem("tether:cf:session") || "{}");
+    expect(current.access_token).toBe("cf-tok-new-1234567890abcdef1234567890");
+    expect(events).not.toContain("SIGNED_OUT");
+
+    localStorage.clear();
+    window.dispatchEvent(new StorageEvent("storage", { key: null }));
+    expect(events).toContain("SIGNED_OUT");
   });
 });

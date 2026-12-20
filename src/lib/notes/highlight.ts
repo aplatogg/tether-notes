@@ -111,9 +111,13 @@ function textFromMarkup(inner: string): string {
  * of the same color so indexes match ProseMirror's `collectDocHighlights`.
  * Used by the global "All highlights" view, so it must not depend on a live editor.
  */
+function asciiLower(str: string): string {
+  return str.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) | 32));
+}
+
 export function extractHighlights(html: string): NoteHighlight[] {
   const highlights: NoteHighlight[] = [];
-  const lower = html.toLowerCase();
+  const lower = asciiLower(html);
   let lastEnd = -1;
   let lastTrailingSpace = false;
   let cursor = 0;

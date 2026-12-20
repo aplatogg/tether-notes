@@ -222,4 +222,10 @@ describe("sanitizeHtml hardening", () => {
     expect(text).toBe("safe");
     expect(elapsed).toBeLessThan(250);
   });
+
+  it("keeps 1:1 index parity when case-expanding Unicode characters precede <script>", () => {
+    const prefix = "İ".repeat(12);
+    const payload = `<p>${prefix}</p><script>alert(1)</script><p>after</p>`;
+    expect(bodyToPlainText(payload, { skipCache: true })).toBe(`${prefix}\nafter`);
+  });
 });

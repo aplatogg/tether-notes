@@ -303,8 +303,12 @@ export function sanitizeHtml(html: string): string {
 const PLAIN_TEXT_CACHE_LIMIT = 500;
 const plainTextCache = new Map<string, string>();
 
+function asciiLower(str: string): string {
+  return str.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) | 32));
+}
+
 function stripTagBlock(html: string, tagName: string): string {
-  const lower = html.toLowerCase();
+  const lower = asciiLower(html);
   const openPrefix = `<${tagName}`;
   const closeTag = `</${tagName}>`;
   let cursor = 0;

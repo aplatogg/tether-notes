@@ -332,6 +332,7 @@ interface CloudflareDigestResponse {
 
 function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapter {
   const knownUpdatedAt = new Map<string, string>();
+  let knownUserId: string | null = null;
 
   const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
     const res = await client.request<CloudflarePullResponse>("/api/notes", {
@@ -346,6 +347,7 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
       ),
     };
     const notes = combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+    knownUserId = userId;
     knownUpdatedAt.clear();
     for (const n of notes) {
       knownUpdatedAt.set(n.id, n.updatedAt);
@@ -399,28 +401,36 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
 
     async subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
       let stopped = false;
+      let inFlight = false;
       let lastWsSignature: string | null = null;
       let consecutiveErrors = 0;
-      knownUpdatedAt.clear();
 
-      try {
-        const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
-          method: "GET",
-        });
-        if (!stopped) {
-          for (const item of initial.notes ?? []) {
-            knownUpdatedAt.set(item.id, item.updated_at);
+      if (knownUserId !== userId) {
+        knownUserId = userId;
+        knownUpdatedAt.clear();
+      }
+
+      if (knownUpdatedAt.size === 0) {
+        try {
+          const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+            method: "GET",
+          });
+          if (!stopped) {
+            for (const item of initial.notes ?? []) {
+              knownUpdatedAt.set(item.id, item.updated_at);
+            }
+            lastWsSignature =
+              initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
           }
-          lastWsSignature =
-            initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
+        } catch {
+          // Proceed; first poll will seed or diff state.
         }
-      } catch {
-        // Proceed; first poll will seed state.
       }
 
       const poll = async () => {
-        if (stopped) return;
+        if (stopped || inFlight) return;
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        inFlight = true;
         try {
           const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
             method: "GET",
@@ -429,28 +439,28 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
           consecutiveErrors = 0;
 
           const digestEntries = digest.notes ?? [];
-          const nextIds = new Set<string>();
-          const changedIds = new Set<string>();
-          for (const item of digestEntries) {
-            nextIds.add(item.id);
-            if (knownUpdatedAt.get(item.id) !== item.updated_at) {
-              changedIds.add(item.id);
+          let hasChanges = digestEntries.length !== knownUpdatedAt.size;
+          if (!hasChanges) {
+            for (const item of digestEntries) {
+              if (knownUpdatedAt.get(item.id) !== item.updated_at) {
+                hasChanges = true;
+                break;
+              }
             }
           }
 
-          for (const prevId of Array.from(knownUpdatedAt.keys())) {
-            if (!nextIds.has(prevId)) {
-              knownUpdatedAt.delete(prevId);
-              void onRemoteDelete?.(prevId);
-            }
-          }
-
-          if (changedIds.size > 0) {
+          if (hasChanges) {
+            const prevKnown = new Map(knownUpdatedAt);
             const notes = await pullCloudflareNotes(userId);
             if (stopped) return;
             for (const n of notes) {
-              if (changedIds.has(n.id)) {
+              if (prevKnown.get(n.id) !== n.updatedAt) {
                 await onRemoteNote(n);
+              }
+            }
+            for (const prevId of prevKnown.keys()) {
+              if (!knownUpdatedAt.has(prevId)) {
+                await onRemoteDelete?.(prevId);
               }
             }
           }
@@ -469,27 +479,18 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
           if (consecutiveErrors >= 3) {
             onError(err);
           }
+        } finally {
+          inFlight = false;
         }
       };
 
       const intervalId = globalThis.setInterval(() => {
         void poll();
       }, 30_000);
-      const onFocus = () => {
-        void poll();
-      };
-      if (typeof window !== "undefined") {
-        window.addEventListener("focus", onFocus);
-        window.addEventListener("online", onFocus);
-      }
 
       return async () => {
         stopped = true;
         globalThis.clearInterval(intervalId);
-        if (typeof window !== "undefined") {
-          window.removeEventListener("focus", onFocus);
-          window.removeEventListener("online", onFocus);
-        }
       };
     },
   };

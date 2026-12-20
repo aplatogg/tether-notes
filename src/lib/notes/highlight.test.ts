@@ -82,4 +82,10 @@ describe("highlight helpers", () => {
     expect(result).toEqual([]);
     expect(elapsed).toBeLessThan(250);
   });
+
+  it("keeps 1:1 index parity when case-expanding Unicode characters precede <mark>", () => {
+    const prefix = "İ".repeat(12);
+    const html = `<p>${prefix}<mark data-color="green">important</mark></p>`;
+    expect(extractHighlights(html)).toEqual([{ index: 0, text: "important", color: "green" }]);
+  });
 });

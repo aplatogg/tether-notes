@@ -554,10 +554,9 @@ export default {
                 if (squatter) {
                   await env.DB.batch([
                     env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(squatter.id),
-                    env.DB.prepare("UPDATE users SET email = ? WHERE id = ?").bind(
-                      `reclaimed-${squatter.id}@reclaimed.local`,
-                      squatter.id,
-                    ),
+                    env.DB.prepare(
+                      "UPDATE users SET email = ?, password_hash = '__RECLAIMED__' WHERE id = ?",
+                    ).bind(`reclaimed-${squatter.id}@reclaimed.local`, squatter.id),
                     env.DB.prepare(
                       "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
                     ).bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL),
@@ -1420,32 +1419,28 @@ export default {
         const perm = await canReadNote(env, noteId, auth.user.id);
         if (!perm.canEdit) return errorJson(request, "You cannot attach files to this note.", 403);
 
-        let formRequest = request;
-        if (!Number.isFinite(contentLen) || contentLen <= 0) {
-          if (!request.body) return errorJson(request, "Missing file payload", 400);
-          let streamedBytes = 0;
-          const limiter = new TransformStream({
-            transform(chunk, controller) {
-              streamedBytes += chunk.byteLength;
-              if (streamedBytes > maxUploadBytes) {
-                controller.error(new Error("PAYLOAD_TOO_LARGE"));
-                return;
-              }
-              controller.enqueue(chunk);
-            },
-          });
-          formRequest = new Request(request.url, {
-            method: request.method,
-            headers: request.headers,
-            body: request.body.pipeThrough(limiter),
-          });
-        }
+        if (!request.body) return errorJson(request, "Missing file payload", 400);
+        let streamedBytes = 0;
+        let tooLarge = false;
+        const limiter = new TransformStream({
+          transform(chunk, controller) {
+            streamedBytes += chunk.byteLength;
+            if (streamedBytes > maxUploadBytes) {
+              tooLarge = true;
+              controller.error(new Error("PAYLOAD_TOO_LARGE"));
+              return;
+            }
+            controller.enqueue(chunk);
+          },
+        });
 
         let form;
         try {
-          form = await formRequest.formData();
-        } catch (formErr) {
-          if (formErr instanceof Error && formErr.message === "PAYLOAD_TOO_LARGE") {
+          form = await new Response(request.body.pipeThrough(limiter), {
+            headers: request.headers,
+          }).formData();
+        } catch {
+          if (tooLarge) {
             return errorJson(request, "File exceeds 25 MB limit", 413);
           }
           return errorJson(request, "Invalid multipart payload", 400);

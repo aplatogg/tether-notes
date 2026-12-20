@@ -98,10 +98,32 @@ export class CloudflareTetherClient {
     if (this.storageListenerInstalled || typeof window === "undefined") return;
     this.storageListenerInstalled = true;
     window.addEventListener("storage", (event) => {
-      if (event.key !== SESSION_STORAGE_KEY) return;
+      if (event.key !== SESSION_STORAGE_KEY && event.key !== null) return;
+      this.verifiedSessionToken = null;
       const next = readStoredSession();
       this.emitAuth(next ? "SIGNED_IN" : "SIGNED_OUT", next);
     });
+  }
+
+  private async verifySessionInBackground(token: string): Promise<void> {
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timer = controller
+      ? globalThis.setTimeout(() => controller.abort(), 5_000)
+      : null;
+    try {
+      await this.request<{ user: CloudflareUser }>(
+        "/api/auth/me",
+        { method: "GET", signal: controller?.signal },
+        true,
+      );
+      if (readStoredSession()?.access_token === token) {
+        this.verifiedSessionToken = token;
+      }
+    } catch {
+      // Transient network/timeout error: preserve local-first session; 401 is handled in request().
+    } finally {
+      if (timer !== null) globalThis.clearTimeout(timer);
+    }
   }
 
   private emitAuth(
@@ -119,9 +141,10 @@ export class CloudflareTetherClient {
 
   async request<T>(path: string, init: RequestInit = {}, authRequired = true): Promise<T> {
     const session = readStoredSession();
+    const sentToken = session?.access_token ?? null;
     const headers = new Headers(init.headers);
-    if (authRequired && session?.access_token && !headers.has("Authorization")) {
-      headers.set("Authorization", `Bearer ${session.access_token}`);
+    if (authRequired && sentToken && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${sentToken}`);
     }
     if (
       init.body &&
@@ -142,8 +165,12 @@ export class CloudflareTetherClient {
 
     if (!res.ok) {
       if (res.status === 401 && authRequired) {
-        writeStoredSession(null);
-        this.emitAuth("SIGNED_OUT", null);
+        const currentToken = readStoredSession()?.access_token ?? null;
+        if (sentToken && currentToken === sentToken) {
+          this.verifiedSessionToken = null;
+          writeStoredSession(null);
+          this.emitAuth("SIGNED_OUT", null);
+        }
       }
       throw new Error(payload?.error || payload?.message || `Request failed (${res.status})`);
     }
@@ -163,17 +190,7 @@ export class CloudflareTetherClient {
       }
       const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
       if (isOnline && this.verifiedSessionToken !== session.access_token) {
-        try {
-          await this.request<{ user: CloudflareUser }>("/api/auth/me", { method: "GET" }, true);
-          this.verifiedSessionToken = session.access_token;
-        } catch {
-          const after = readStoredSession();
-          if (!after) {
-            this.verifiedSessionToken = null;
-            return { data: { session: null }, error: null };
-          }
-          // Transient network/offline error: preserve local-first session.
-        }
+        void this.verifySessionInBackground(session.access_token);
       }
       return { data: { session }, error: null };
     },
@@ -221,6 +238,7 @@ export class CloudflareTetherClient {
           false,
         );
         writeStoredSession(res.session);
+        this.verifiedSessionToken = res.session.access_token;
         this.emitAuth("SIGNED_IN", res.session);
         return {
           data: { session: res.session, user: res.session.user },
@@ -254,6 +272,7 @@ export class CloudflareTetherClient {
           false,
         );
         writeStoredSession(res.session);
+        this.verifiedSessionToken = res.session.access_token;
         this.emitAuth("SIGNED_IN", res.session);
         return {
           data: { session: res.session, user: res.session.user },
@@ -287,6 +306,7 @@ export class CloudflareTetherClient {
         }
       }
       if (scope !== "others") {
+        this.verifiedSessionToken = null;
         writeStoredSession(null);
         this.emitAuth("SIGNED_OUT", null);
       }

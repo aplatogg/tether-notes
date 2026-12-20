@@ -91,18 +91,17 @@ export function useNotesWorkspace(
   // events are applied in place. Local-only mode keeps using IndexedDB.
   const [serverNotes, setServerNotes] = useState<Note[] | null>(null);
 
-  const applyPulled = useEffectEvent((pulled: Note[]) => {
+  const applyPulled = useEffectEvent((pulled: Note[], phase?: string) => {
     setServerNotes(() => {
       const merged = new Map(pulled.map((note) => [note.id, note]));
       // The engine pulls before it pushes, so its snapshot can predate a local
       // write made moments ago. Keep an unconfirmed local row only if it is
-      // strictly newer than the server copy (so a stale Dexie closure cannot
-      // overwrite a just-synced server row with old "pending"/"error" status).
+      // strictly newer than the server copy (or if the sync phase itself is "error").
       for (const local of localNotes ?? []) {
         if (local.syncStatus === "synced") continue;
         const remote = merged.get(local.id);
         if (
-          local.syncStatus === "error" ||
+          (phase === "error" && local.syncStatus === "error") ||
           !remote ||
           compareIsoTimestamps(local.updatedAt, remote.updatedAt) > 0
         ) {
@@ -200,7 +199,7 @@ export function useNotesWorkspace(
       if (next.phase === "synced" || next.phase === "error" || next.phase === "local-only") {
         setSyncTick((tick) => tick + 1);
         const pulled = engine.getLastPull();
-        if (pulled) applyPulled(pulled);
+        if (pulled) applyPulled(pulled, next.phase);
       }
     });
     const handleFocus = () => void engine.sync();

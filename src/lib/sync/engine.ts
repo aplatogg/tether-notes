@@ -217,6 +217,7 @@ async stop(): Promise<void> {
                 this.reconnectTimer = null;
                 if (!this.stopping && !this.stopped && this.active) {
                   void this.ensureSubscription();
+                  void this.sync();
                 }
               }, 30_000);
             }
@@ -497,6 +498,17 @@ async stop(): Promise<void> {
               await this.repository.removeMutation(mutation.noteId, mutation.operationId);
               if (serverNote) {
                 await this.repository.mergeRemote(serverNote);
+                if (this.lastPull) {
+                  const idx = this.lastPull.findIndex((item) => item.id === serverNote.id);
+                  if (idx >= 0) {
+                    this.lastPull[idx] = serverNote;
+                  } else {
+                    this.lastPull.push(serverNote);
+                  }
+                }
+                for (const listener of this.remoteListeners) {
+                  listener({ type: "note", note: serverNote });
+                }
               }
               continue;
             } catch {
