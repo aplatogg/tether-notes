@@ -106,7 +106,10 @@ async function verifyPassword(password, storedHash) {
 }
 
 async function signAttachmentUrl(env, path, exp, download) {
-  const secret = env.ATTACH_SIGNING_KEY || "fallback-dev-signing-key";
+  const secret = env.ATTACH_SIGNING_KEY;
+  if (!secret) {
+    throw new Error("Attachment signing key is not configured");
+  }
   const key = await crypto.subtle.importKey(
     "raw",
     new TextEncoder().encode(secret),
@@ -117,6 +120,25 @@ async function signAttachmentUrl(env, path, exp, download) {
   const payload = `${path}:${exp}:${download || ""}`;
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
   return toHex(new Uint8Array(sig));
+}
+
+function getClientIp(request) {
+  const cfIp = request.headers.get("CF-Connecting-IP");
+  if (cfIp) return cfIp.trim();
+  const xff = request.headers.get("X-Forwarded-For") || "";
+  return xff.split(",")[0]?.trim() || "unknown";
+}
+
+async function checkRateLimit(env, bucket, ip, maxRequests, windowSeconds) {
+  if (!env.ATTACHMENTS_KV) return true;
+  const key = `rl:${bucket}:${ip}`;
+  const raw = await env.ATTACHMENTS_KV.get(key);
+  const count = raw ? Number.parseInt(raw, 10) || 0 : 0;
+  if (count >= maxRequests) return false;
+  await env.ATTACHMENTS_KV.put(key, String(count + 1), {
+    expirationTtl: windowSeconds,
+  });
+  return true;
 }
 
 async function createSession(env, userId) {
@@ -332,6 +354,19 @@ export default {
 
       // Auth routes
       if (request.method === "POST" && path === "/api/auth/signup") {
+        if (!(await checkRateLimit(env, "signup", getClientIp(request), 5, 3600))) {
+          return new Response(
+            JSON.stringify({ error: "Too many signup attempts. Please try again later." }),
+            {
+              status: 429,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Retry-After": "3600",
+                ...corsHeadersFor(request),
+              },
+            },
+          );
+        }
         const body = await request.json().catch(() => null);
         const email = String(body?.email || "").trim().toLowerCase();
         const password = String(body?.password || "");
@@ -357,6 +392,19 @@ export default {
       }
 
       if (request.method === "POST" && path === "/api/auth/signin") {
+        if (!(await checkRateLimit(env, "signin", getClientIp(request), 15, 900))) {
+          return new Response(
+            JSON.stringify({ error: "Too many login attempts. Please try again later." }),
+            {
+              status: 429,
+              headers: {
+                "Content-Type": "application/json; charset=utf-8",
+                "Retry-After": "900",
+                ...corsHeadersFor(request),
+              },
+            },
+          );
+        }
         const body = await request.json().catch(() => null);
         const email = String(body?.email || "").trim().toLowerCase();
         const password = String(body?.password || "");
@@ -406,6 +454,85 @@ export default {
 
       if (request.method === "GET" && path === "/api/auth/me") {
         return json(request, { user: auth.user });
+      }
+
+      if (request.method === "DELETE" && path === "/api/auth/account") {
+        const atts = await env.DB.prepare(
+          `SELECT a.path FROM note_attachments a
+           LEFT JOIN notes n ON n.id = a.note_id
+           WHERE a.user_id = ? OR n.user_id = ?`,
+        )
+          .bind(auth.user.id, auth.user.id)
+          .all();
+        for (const att of atts.results || []) {
+          if (att.path) await env.ATTACHMENTS_KV.delete(`att:${att.path}`);
+        }
+        await env.DB.prepare(
+          `UPDATE notes SET workspace_id = NULL
+           WHERE workspace_id IN (SELECT id FROM workspaces WHERE owner_id = ?)`,
+        )
+          .bind(auth.user.id)
+          .run();
+        await env.DB.prepare("DELETE FROM workspaces WHERE owner_id = ?")
+          .bind(auth.user.id)
+          .run();
+        await env.DB.prepare("DELETE FROM users WHERE id = ?").bind(auth.user.id).run();
+        return json(request, { ok: true });
+      }
+
+      // Notes digest (lightweight poll check)
+      if (request.method === "GET" && path === "/api/notes/digest") {
+        const ownDigest = await env.DB.prepare(
+          `SELECT n.id, n.updated_at FROM notes n
+           WHERE n.user_id = ?
+              OR (n.workspace_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM workspace_members wm
+                    WHERE wm.workspace_id = n.workspace_id AND wm.user_id = ?
+                  ))`,
+        )
+          .bind(auth.user.id, auth.user.id)
+          .all();
+        const grantedDigest = await env.DB.prepare(
+          `SELECT n.id, n.updated_at
+           FROM note_grants g
+           JOIN notes n ON n.id = g.note_id
+           WHERE g.grantee_id = ? AND n.deleted_at IS NULL`,
+        )
+          .bind(auth.user.id)
+          .all();
+        const wsRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM workspace_members WHERE user_id = ?",
+        )
+          .bind(auth.user.id)
+          .first();
+        const invRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM workspace_invites WHERE email = ?",
+        )
+          .bind(auth.user.email.toLowerCase())
+          .first();
+
+        const byId = new Map();
+        for (const r of ownDigest.results || []) byId.set(r.id, r.updated_at);
+        for (const r of grantedDigest.results || []) {
+          if (!byId.has(r.id)) byId.set(r.id, r.updated_at);
+        }
+        const notes = Array.from(byId.entries()).map(([id, updated_at]) => ({
+          id,
+          updated_at,
+        }));
+        return json(request, {
+          notes,
+          wsCount: Number(wsRow?.cnt ?? 0),
+          inviteCount: Number(invRow?.cnt ?? 0),
+        });
+      }
+
+      const leaveSharedMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/leave-shared$/i);
+      if (request.method === "DELETE" && leaveSharedMatch) {
+        await env.DB.prepare("DELETE FROM note_grants WHERE note_id = ? AND grantee_id = ?")
+          .bind(leaveSharedMatch[1], auth.user.id)
+          .run();
+        return json(request, { ok: true });
       }
 
       // Notes sync

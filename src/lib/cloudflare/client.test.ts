@@ -73,4 +73,44 @@ describe("CloudflareTetherClient", () => {
     const authHeader = new Headers(secondInit.headers).get("Authorization");
     expect(authHeader).toBe("Bearer cf-tok-1234567890abcdef1234567890abcdef");
   });
+
+  it("polls lightweight /api/notes/digest without re-pulling full /api/notes when unchanged", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-1234567890abcdef1234567890abcdef",
+        user: { id: "d3771376-b6af-4630-8159-b8165d82056d", email: "plato@example.com" },
+      }),
+    );
+
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        notes: [{ id: "11111111-1111-4111-8111-111111111111", updated_at: "2026-12-20T00:00:00.000Z" }],
+        wsCount: 2,
+        inviteCount: 0,
+      }),
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
+    const adapter = createSupabaseSyncAdapter(client as unknown as SupabaseClient);
+    const onRemoteNote = vi.fn();
+    const stop = await adapter.subscribe?.(
+      "d3771376-b6af-4630-8159-b8165d82056d",
+      onRemoteNote,
+      vi.fn(),
+    );
+
+    await vi.advanceTimersByTimeAsync(100);
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stop?.();
+    vi.useRealTimers();
+
+    const calledUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+    expect(calledUrls.every((u) => u.endsWith("/api/notes/digest"))).toBe(true);
+    expect(onRemoteNote).not.toHaveBeenCalled();
+  });
 });

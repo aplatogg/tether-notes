@@ -87,6 +87,7 @@ import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
 import { tagColor } from "@/lib/notes/tags";
 import type { Note, NoteScope, NoteSortMode } from "@/lib/notes/types";
 import { createSupabaseSyncAdapter } from "@/lib/supabase/adapter";
+import { isCloudflareClient } from "@/lib/cloudflare/client";
 import { getSupabaseBrowserClient } from "@/lib/supabase/client";
 import { getNotesDatabase } from "@/lib/db/database";
 import { NotesRepository } from "@/lib/db/repository";
@@ -532,7 +533,7 @@ function NotesWorkspace({
   // Live-refresh the workspace list + invite inbox when our membership rows change
   // (invited / accepted / removed), so an already-open session sees it without reload.
   useEffect(() => {
-    if (!client || !userId) return;
+    if (!client || !userId || isCloudflareClient(client)) return;
     const channel = client
       .channel(`workspace-list:${userId}:${globalThis.crypto.randomUUID()}`)
       .on(
@@ -895,10 +896,17 @@ async function handleDeleteForever() {
     const targetId = activeDraft.id;
     try {
       if (client) {
-        const rpcRes = await client.rpc("leave_shared_note", { p_note_id: targetId });
-        if (rpcRes.error) {
-          const fallback = await client.from("note_grants").delete().eq("note_id", targetId);
-          if (fallback.error) throw fallback.error;
+        if (isCloudflareClient(client)) {
+          await client.request(
+            `/api/notes/${encodeURIComponent(targetId)}/leave-shared`,
+            { method: "DELETE" },
+          );
+        } else {
+          const rpcRes = await client.rpc("leave_shared_note", { p_note_id: targetId });
+          if (rpcRes.error) {
+            const fallback = await client.from("note_grants").delete().eq("note_id", targetId);
+            if (fallback.error) throw fallback.error;
+          }
         }
       }
       await workspace.leaveSharedLocal(targetId);
@@ -2351,13 +2359,17 @@ function CloudWorkspace({
       }}
       onDeleteAccount={async () => {
         const currentUserId = session.user.id;
-        const { error } = await client.rpc("delete_my_account");
-        if (error) {
-          throw new Error(
-            error.message.includes("delete_my_account")
-              ? "Account deletion migration is not yet active on Supabase. Apply the v0.5.4 SQL migration first."
-              : error.message,
-          );
+        if (isCloudflareClient(client)) {
+          await client.request("/api/auth/account", { method: "DELETE" });
+        } else {
+          const { error } = await client.rpc("delete_my_account");
+          if (error) {
+            throw new Error(
+              error.message.includes("delete_my_account")
+                ? "Account deletion migration is not yet active on Supabase. Apply the v0.5.4 SQL migration first."
+                : error.message,
+            );
+          }
         }
         clearAiConfig();
         clearPlainTextCache();
