@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { isCloudflareClient, type CloudflareTetherClient } from "@/lib/cloudflare/client";
 import type { Note } from "@/lib/notes/types";
 import type { SyncAdapter } from "@/lib/sync/engine";
 
@@ -313,7 +314,132 @@ async function pullNotes(client: SupabaseClient, userId: string): Promise<Note[]
   return combinePulledNotes(ownRows, grantedRes.data ?? [], userId, meta);
 }
 
+interface CloudflarePullResponse {
+  ownRows: unknown[];
+  grantedRows: unknown[];
+  shareMeta: {
+    owners: Array<{ note_id: string; owner_email: string }>;
+    groups: Array<{ note_id: string; group_name: string }>;
+  };
+}
+
+function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapter {
+  const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
+    const res = await client.request<CloudflarePullResponse>("/api/notes", {
+      method: "GET",
+    });
+    const meta: ShareMeta = {
+      ownerEmailByNote: new Map(
+        (res.shareMeta?.owners ?? []).map((row) => [row.note_id, row.owner_email]),
+      ),
+      groupByNote: new Map(
+        (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name]),
+      ),
+    };
+    return combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+  };
+
+  return {
+    async pull(userId) {
+      return pullCloudflareNotes(userId);
+    },
+
+    async upsert(note) {
+      const res = await client.request<{ note?: unknown }>(
+        `/api/notes/${encodeURIComponent(note.id)}`,
+        {
+          method: "PUT",
+          body: JSON.stringify(noteToRemoteRow(note)),
+        },
+      );
+      if (res?.note && note.userId) {
+        return remoteRowToNote(res.note, note.userId);
+      }
+    },
+
+    async softDelete(note) {
+      const res = await client.request<{ note?: unknown }>(
+        `/api/notes/${encodeURIComponent(note.id)}/soft-delete`,
+        {
+          method: "PATCH",
+          body: JSON.stringify(noteToRemoteRow(note)),
+        },
+      );
+      if (res?.note && note.userId) {
+        return remoteRowToNote(res.note, note.userId);
+      }
+    },
+
+    async purge(noteId) {
+      await client.request(`/api/notes/${encodeURIComponent(noteId)}`, {
+        method: "DELETE",
+      });
+    },
+
+    subscribe(userId, onRemoteNote, onError, onRemoteDelete, onWorkspaceChange) {
+      let stopped = false;
+      const knownUpdatedAt = new Map<string, string>();
+      const poll = async () => {
+        if (stopped) return;
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        try {
+          const notes = await pullCloudflareNotes(userId);
+          if (stopped) return;
+          const nextIds = new Set<string>();
+          for (const n of notes) {
+            nextIds.add(n.id);
+            const prevTs = knownUpdatedAt.get(n.id);
+            if (prevTs !== n.updatedAt) {
+              knownUpdatedAt.set(n.id, n.updatedAt);
+              if (prevTs !== undefined) {
+                void onRemoteNote(n);
+              }
+            }
+          }
+          for (const prevId of knownUpdatedAt.keys()) {
+            if (!nextIds.has(prevId)) {
+              knownUpdatedAt.delete(prevId);
+              void onRemoteDelete?.(prevId);
+            }
+          }
+          void onWorkspaceChange?.();
+        } catch (err) {
+          onError(err);
+        }
+      };
+
+      const intervalId = globalThis.setInterval(() => {
+        void poll();
+      }, 20_000);
+      const onFocus = () => {
+        void poll();
+      };
+      if (typeof window !== "undefined") {
+        window.addEventListener("focus", onFocus);
+        window.addEventListener("online", onFocus);
+      }
+      void pullCloudflareNotes(userId)
+        .then((notes) => {
+          for (const n of notes) knownUpdatedAt.set(n.id, n.updatedAt);
+        })
+        .catch(() => {});
+
+      return async () => {
+        stopped = true;
+        globalThis.clearInterval(intervalId);
+        if (typeof window !== "undefined") {
+          window.removeEventListener("focus", onFocus);
+          window.removeEventListener("online", onFocus);
+        }
+      };
+    },
+  };
+}
+
 export function createSupabaseSyncAdapter(client: SupabaseClient): SyncAdapter {
+  if (isCloudflareClient(client)) {
+    return createCloudflareSyncAdapter(client);
+  }
   const write = async (note: Note): Promise<Note | void> => {
     // Ownership guard (the server enforces the same invariant via trigger): a
     // write must never claim a foreign author. Workspace notes carry their real

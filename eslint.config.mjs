@@ -14,5 +14,6 @@ export default defineConfig([
     "src-tauri/target/**",
     "src-tauri/gen/**",
     "android/**",
+    "worker/**",
   ]),
 ]);

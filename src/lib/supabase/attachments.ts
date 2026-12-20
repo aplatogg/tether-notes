@@ -1,5 +1,6 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
 import { z } from "zod";
+import { isCloudflareClient } from "@/lib/cloudflare/client";
 
 export interface NoteAttachment {
   id: string;
@@ -46,6 +47,13 @@ export async function listAttachments(
   client: SupabaseClient,
   noteId: string,
 ): Promise<NoteAttachment[]> {
+  if (isCloudflareClient(client)) {
+    const res = await client.request<{ attachments: unknown[] }>(
+      `/api/notes/${encodeURIComponent(noteId)}/attachments`,
+      { method: "GET" },
+    );
+    return (res.attachments ?? []).map(toAttachment);
+  }
   const { data, error } = await client
     .from("note_attachments")
     .select("id,note_id,user_id,path,name,mime,size_bytes,created_at")
@@ -114,6 +122,20 @@ export async function uploadAttachment(
     );
   }
 
+  if (isCloudflareClient(client)) {
+    const form = new FormData();
+    form.append("file", file, fileName);
+    form.append("name", fileName);
+    const res = await client.request<{ attachment: unknown }>(
+      `/api/notes/${encodeURIComponent(noteId)}/attachments`,
+      {
+        method: "POST",
+        body: form,
+      },
+    );
+    return toAttachment(res.attachment);
+  }
+
   await assertCanAttach(client, noteId);
 
   // The bucket policy scopes objects to the uploader's folder, so the path uses
@@ -157,6 +179,12 @@ export async function removeAttachment(
   client: SupabaseClient,
   attachment: NoteAttachment,
 ): Promise<void> {
+  if (isCloudflareClient(client)) {
+    await client.request(`/api/attachments/${encodeURIComponent(attachment.id)}`, {
+      method: "DELETE",
+    });
+    return;
+  }
   // Delete the storage object BEFORE the note_attachments DB row so the RLS
   // DELETE policy on storage.objects can still join note_attachments -> notes.
   const { error: storageError } = await client.storage.from(BUCKET).remove([attachment.path]);
@@ -181,6 +209,17 @@ export async function attachmentUrl(
   expiresSeconds = 3600,
   options?: { download?: boolean | string },
 ): Promise<string> {
+  if (isCloudflareClient(client)) {
+    const res = await client.request<{ signedUrl: string }>("/api/attachments/sign", {
+      method: "POST",
+      body: JSON.stringify({
+        path,
+        expiresSeconds,
+        download: options?.download ?? false,
+      }),
+    });
+    return res.signedUrl;
+  }
   const { data, error } = options?.download
     ? await client.storage.from(BUCKET).createSignedUrl(path, expiresSeconds, { download: options.download })
     : await client.storage.from(BUCKET).createSignedUrl(path, expiresSeconds);

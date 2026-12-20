@@ -1,0 +1,247 @@
+export const DEFAULT_TETHER_API_URL =
+  "https://tether-api.halfeast-mail-d868ddc3.workers.dev";
+
+const SESSION_STORAGE_KEY = "tether:cf:session";
+
+export interface CloudflareUser {
+  id: string;
+  email?: string;
+}
+
+export interface CloudflareSession {
+  access_token: string;
+  user: CloudflareUser;
+}
+
+type AuthChangeCallback = (
+  event: "SIGNED_IN" | "SIGNED_OUT" | "INITIAL_SESSION",
+  session: CloudflareSession | null,
+) => void;
+
+export function readCloudflareApiUrl(): string {
+  const configured = process.env.NEXT_PUBLIC_TETHER_API_URL?.trim();
+  return (configured || DEFAULT_TETHER_API_URL).replace(/\/+$/u, "");
+}
+
+function readStoredSession(): CloudflareSession | null {
+  if (typeof globalThis.localStorage === "undefined") return null;
+  try {
+    const raw = globalThis.localStorage.getItem(SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<CloudflareSession> | null;
+    if (
+      !parsed ||
+      typeof parsed.access_token !== "string" ||
+      !parsed.access_token ||
+      typeof parsed.user?.id !== "string" ||
+      !parsed.user.id
+    ) {
+      return null;
+    }
+    return {
+      access_token: parsed.access_token,
+      user: {
+        id: parsed.user.id,
+        email: typeof parsed.user.email === "string" ? parsed.user.email : undefined,
+      },
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredSession(session: CloudflareSession | null): void {
+  if (typeof globalThis.localStorage === "undefined") return;
+  try {
+    if (!session) {
+      globalThis.localStorage.removeItem(SESSION_STORAGE_KEY);
+    } else {
+      globalThis.localStorage.setItem(SESSION_STORAGE_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore storage quota errors
+  }
+}
+
+export class CloudflareTetherClient {
+  readonly isCloudflareClient = true;
+  readonly baseUrl: string;
+  private listeners = new Set<AuthChangeCallback>();
+
+  constructor(baseUrl: string = readCloudflareApiUrl()) {
+    this.baseUrl = baseUrl.replace(/\/+$/u, "");
+  }
+
+  private emitAuth(
+    event: "SIGNED_IN" | "SIGNED_OUT" | "INITIAL_SESSION",
+    session: CloudflareSession | null,
+  ): void {
+    for (const cb of this.listeners) {
+      try {
+        cb(event, session);
+      } catch {
+        // isolate subscriber errors
+      }
+    }
+  }
+
+  async request<T>(path: string, init: RequestInit = {}, authRequired = true): Promise<T> {
+    const session = readStoredSession();
+    const headers = new Headers(init.headers);
+    if (authRequired && session?.access_token && !headers.has("Authorization")) {
+      headers.set("Authorization", `Bearer ${session.access_token}`);
+    }
+    if (
+      init.body &&
+      typeof init.body === "string" &&
+      !headers.has("Content-Type")
+    ) {
+      headers.set("Content-Type", "application/json");
+    }
+
+    const res = await fetch(`${this.baseUrl}${path}`, {
+      ...init,
+      headers,
+    });
+
+    const payload = (await res.json().catch(() => null)) as
+      | { error?: string; message?: string }
+      | null;
+
+    if (!res.ok) {
+      if (res.status === 401 && authRequired) {
+        writeStoredSession(null);
+        this.emitAuth("SIGNED_OUT", null);
+      }
+      throw new Error(payload?.error || payload?.message || `Request failed (${res.status})`);
+    }
+
+    return payload as T;
+  }
+
+  readonly auth = {
+    getSession: async (): Promise<{
+      data: { session: CloudflareSession | null };
+      error: Error | null;
+    }> => {
+      const session = readStoredSession();
+      if (!session) {
+        return { data: { session: null }, error: null };
+      }
+      return { data: { session }, error: null };
+    },
+
+    getUser: async (): Promise<{
+      data: { user: CloudflareUser | null };
+      error: Error | null;
+    }> => {
+      const session = readStoredSession();
+      return { data: { user: session?.user ?? null }, error: null };
+    },
+
+    onAuthStateChange: (
+      callback: AuthChangeCallback,
+    ): { data: { subscription: { unsubscribe: () => void } } } => {
+      this.listeners.add(callback);
+      return {
+        data: {
+          subscription: {
+            unsubscribe: () => {
+              this.listeners.delete(callback);
+            },
+          },
+        },
+      };
+    },
+
+    signInWithPassword: async ({
+      email,
+      password,
+    }: {
+      email: string;
+      password: string;
+    }): Promise<{
+      data: { session: CloudflareSession | null; user: CloudflareUser | null };
+      error: Error | null;
+    }> => {
+      try {
+        const res = await this.request<{ session: CloudflareSession }>(
+          "/api/auth/signin",
+          {
+            method: "POST",
+            body: JSON.stringify({ email, password }),
+          },
+          false,
+        );
+        writeStoredSession(res.session);
+        this.emitAuth("SIGNED_IN", res.session);
+        return {
+          data: { session: res.session, user: res.session.user },
+          error: null,
+        };
+      } catch (err) {
+        return {
+          data: { session: null, user: null },
+          error: err instanceof Error ? err : new Error("Authentication failed."),
+        };
+      }
+    },
+
+    signUp: async ({
+      email,
+      password,
+    }: {
+      email: string;
+      password: string;
+    }): Promise<{
+      data: { session: CloudflareSession | null; user: CloudflareUser | null };
+      error: Error | null;
+    }> => {
+      try {
+        const res = await this.request<{ session: CloudflareSession }>(
+          "/api/auth/signup",
+          {
+            method: "POST",
+            body: JSON.stringify({ email, password }),
+          },
+          false,
+        );
+        writeStoredSession(res.session);
+        this.emitAuth("SIGNED_IN", res.session);
+        return {
+          data: { session: res.session, user: res.session.user },
+          error: null,
+        };
+      } catch (err) {
+        return {
+          data: { session: null, user: null },
+          error: err instanceof Error ? err : new Error("Sign up failed."),
+        };
+      }
+    },
+
+    signOut: async (options?: { scope?: "global" | "local" | "others" }): Promise<{
+      error: Error | null;
+    }> => {
+      const session = readStoredSession();
+      if (options?.scope !== "local" && session?.access_token) {
+        try {
+          await this.request("/api/auth/signout", { method: "POST" }, true);
+        } catch {
+          // ignore network errors on remote signout
+        }
+      }
+      writeStoredSession(null);
+      this.emitAuth("SIGNED_OUT", null);
+      return { error: null };
+    },
+  };
+}
+
+export function isCloudflareClient(client: unknown): client is CloudflareTetherClient {
+  return Boolean(
+    client &&
+      typeof client === "object" &&
+      (client as { isCloudflareClient?: unknown }).isCloudflareClient === true,
+  );
+}

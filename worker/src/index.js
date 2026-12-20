@@ -1,0 +1,1011 @@
+const MIGRATION_SENTINEL = "__MIGRATE_FROM_SUPABASE__";
+const MAX_NOTE_BODY_CHARS = 5_000_000;
+const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+const ALLOWED_ORIGIN_PATTERNS = [
+  /^https:\/\/tethernotes\.me$/i,
+  /^https:\/\/[a-z0-9-]+\.vercel\.app$/i,
+  /^http:\/\/localhost(:\d+)?$/i,
+  /^http:\/\/127\.0\.0\.1(:\d+)?$/i,
+  /^tauri:\/\/localhost$/i,
+  /^http:\/\/tauri\.localhost$/i,
+  /^capacitor:\/\/localhost$/i,
+];
+
+function corsHeadersFor(request) {
+  const origin = request.headers.get("Origin") || "";
+  const allowed = ALLOWED_ORIGIN_PATTERNS.some((re) => re.test(origin)) ? origin : "https://tethernotes.me";
+  return {
+    "Access-Control-Allow-Origin": allowed,
+    "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+    "Access-Control-Allow-Headers": "Authorization, Content-Type",
+    "Access-Control-Max-Age": "86400",
+    "Vary": "Origin",
+  };
+}
+
+function json(request, data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "Content-Type": "application/json; charset=utf-8",
+      ...corsHeadersFor(request),
+    },
+  });
+}
+
+function errorJson(request, message, status = 400) {
+  return json(request, { error: message }, status);
+}
+
+function toHex(bytes) {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function fromHex(hex) {
+  const clean = hex.trim();
+  const out = new Uint8Array(clean.length / 2);
+  for (let i = 0; i < out.length; i += 1) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
+function constantTimeEqual(a, b) {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i += 1) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+async function sha256Hex(input) {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(input));
+  return toHex(new Uint8Array(digest));
+}
+
+async function hashPassword(password) {
+  const salt = crypto.getRandomValues(new Uint8Array(16));
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations: 100_000, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return `pbkdf2:100000:${toHex(salt)}:${toHex(new Uint8Array(bits))}`;
+}
+
+async function verifyPassword(password, storedHash) {
+  const parts = String(storedHash || "").split(":");
+  if (parts.length !== 4 || parts[0] !== "pbkdf2") return false;
+  const iterations = Number.parseInt(parts[1], 10);
+  if (!Number.isFinite(iterations) || iterations < 10_000) return false;
+  const salt = fromHex(parts[2]);
+  const expected = parts[3];
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(password),
+    "PBKDF2",
+    false,
+    ["deriveBits"],
+  );
+  const bits = await crypto.subtle.deriveBits(
+    { name: "PBKDF2", salt, iterations, hash: "SHA-256" },
+    key,
+    256,
+  );
+  return constantTimeEqual(toHex(new Uint8Array(bits)), expected);
+}
+
+async function signAttachmentUrl(env, path, exp, download) {
+  const secret = env.ATTACH_SIGNING_KEY || "fallback-dev-signing-key";
+  const key = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(secret),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const payload = `${path}:${exp}:${download || ""}`;
+  const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+  return toHex(new Uint8Array(sig));
+}
+
+async function createSession(env, userId) {
+  const rawToken = toHex(crypto.getRandomValues(new Uint8Array(32)));
+  const tokenHash = await sha256Hex(rawToken);
+  const now = new Date();
+  const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+  await env.DB.prepare(
+    "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+  )
+    .bind(tokenHash, userId, expiresAt, now.toISOString())
+    .run();
+  return rawToken;
+}
+
+async function authenticate(request, env) {
+  const authHeader = request.headers.get("Authorization") || "";
+  if (!authHeader.startsWith("Bearer ")) return null;
+  const token = authHeader.slice(7).trim();
+  if (!token || token.length < 32 || token.length > 256) return null;
+  const tokenHash = await sha256Hex(token);
+  const row = await env.DB.prepare(
+    `SELECT s.token_hash, s.expires_at, u.id, u.email
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token_hash = ?`,
+  )
+    .bind(tokenHash)
+    .first();
+  if (!row) return null;
+  if (Date.parse(row.expires_at) <= Date.now()) {
+    await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(tokenHash).run();
+    return null;
+  }
+  return { user: { id: row.id, email: row.email }, tokenHash };
+}
+
+function parseTags(raw) {
+  if (Array.isArray(raw)) return raw;
+  try {
+    const parsed = JSON.parse(raw || "[]");
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function serializeNoteRow(row) {
+  return {
+    id: row.id,
+    user_id: row.user_id,
+    title: row.title ?? "",
+    body: row.body ?? "",
+    tags: parseTags(row.tags),
+    is_pinned: Boolean(row.is_pinned),
+    is_archived: Boolean(row.is_archived),
+    lock_hash: row.lock_hash ?? null,
+    reminder_at: row.reminder_at ?? null,
+    folder: row.folder ?? "",
+    workspace_id: row.workspace_id ?? null,
+    deleted_at: row.deleted_at ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+async function verifySupabaseBridge(env, email, password) {
+  const baseUrl = (env.SUPABASE_AUTH_BRIDGE_URL || "").replace(/\/+$/u, "");
+  const anonKey = env.SUPABASE_AUTH_BRIDGE_ANON_KEY || "";
+  if (!baseUrl || !anonKey) return null;
+  try {
+    const res = await fetch(`${baseUrl}/auth/v1/token?grant_type=password`, {
+      method: "POST",
+      headers: {
+        apikey: anonKey,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ email, password }),
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (!data?.user?.id) return null;
+    return { id: String(data.user.id), email: String(data.user.email || email).toLowerCase() };
+  } catch {
+    return null;
+  }
+}
+
+async function isWorkspaceMember(env, workspaceId, userId) {
+  if (!workspaceId) return false;
+  const row = await env.DB.prepare(
+    "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+  )
+    .bind(workspaceId, userId)
+    .first();
+  return Boolean(row);
+}
+
+async function getWorkspaceRole(env, workspaceId, userId) {
+  const row = await env.DB.prepare(
+    "SELECT role FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+  )
+    .bind(workspaceId, userId)
+    .first();
+  return row ? row.role : null;
+}
+
+async function canReadNote(env, noteId, userId) {
+  const note = await env.DB.prepare("SELECT id, user_id, workspace_id FROM notes WHERE id = ?")
+    .bind(noteId)
+    .first();
+  if (!note) return { allowed: false, note: null, canEdit: false };
+  if (note.user_id === userId) return { allowed: true, note, canEdit: true };
+  if (note.workspace_id && (await isWorkspaceMember(env, note.workspace_id, userId))) {
+    return { allowed: true, note, canEdit: true };
+  }
+  const grant = await env.DB.prepare(
+    "SELECT 1 AS ok FROM note_grants WHERE note_id = ? AND grantee_id = ?",
+  )
+    .bind(noteId, userId)
+    .first();
+  return { allowed: Boolean(grant), note, canEdit: false };
+}
+
+function sanitizeFileName(name) {
+  const cleaned = String(name || "file")
+    .replace(/[^\w.()\- ]+/gu, "_")
+    .replace(/\.{2,}/gu, "_")
+    .replace(/^\.+/u, "")
+    .slice(0, 120);
+  return cleaned || "file";
+}
+
+const ACTIVE_MIME_RE = /(?:html|svg|xml|javascript|ecmascript)/i;
+const ACTIVE_EXT_RE = /\.(?:html?|svg|xhtml|xml|m?js)$/i;
+
+function safeAttachmentMime(rawMime, fileName) {
+  const base = String(rawMime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (!base || ACTIVE_MIME_RE.test(base)) return "application/octet-stream";
+  if (fileName && ACTIVE_EXT_RE.test(fileName.trim())) return "application/octet-stream";
+  return base;
+}
+
+export default {
+  async fetch(request, env) {
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: corsHeadersFor(request) });
+    }
+
+    const url = new URL(request.url);
+    const path = url.pathname.replace(/\/+$/u, "") || "/";
+
+    try {
+      if (request.method === "GET" && path === "/api/health") {
+        return json(request, { ok: true, backend: "cloudflare-d1" });
+      }
+
+      // Public shared note
+      const sharedMatch = path.match(/^\/api\/shared\/([a-f0-9]+)$/i);
+      if (request.method === "GET" && sharedMatch) {
+        const token = sharedMatch[1];
+        const row = await env.DB.prepare(
+          `SELECT n.id, n.title, n.body, n.lock_hash, n.updated_at
+           FROM note_shares s
+           JOIN notes n ON n.id = s.note_id
+           WHERE s.token = ? AND s.revoked_at IS NULL AND n.deleted_at IS NULL`,
+        )
+          .bind(token)
+          .first();
+        if (!row) return json(request, { note: null });
+        const isLocked = Boolean(row.lock_hash);
+        return json(request, {
+          note: {
+            id: row.id,
+            title: isLocked ? "" : row.title,
+            body: isLocked ? null : row.body,
+            updated_at: row.updated_at,
+            is_locked: isLocked,
+          },
+        });
+      }
+
+      // Signed attachment download/preview (HMAC verified, no Bearer header needed for <img>/<audio>)
+      if (request.method === "GET" && path === "/api/attachments/file") {
+        const attPath = url.searchParams.get("path") || "";
+        const exp = Number.parseInt(url.searchParams.get("exp") || "0", 10);
+        const sig = url.searchParams.get("sig") || "";
+        const download = url.searchParams.get("download") || "";
+        if (!attPath || !exp || !sig || exp < Math.floor(Date.now() / 1000)) {
+          return errorJson(request, "Signed URL expired or invalid", 403);
+        }
+        const expectedSig = await signAttachmentUrl(env, attPath, exp, download);
+        if (!constantTimeEqual(sig, expectedSig)) {
+          return errorJson(request, "Invalid signature", 403);
+        }
+        const { value, metadata } = await env.ATTACHMENTS_KV.getWithMetadata(`att:${attPath}`, {
+          type: "arrayBuffer",
+        });
+        if (!value) return errorJson(request, "Attachment not found", 404);
+        const headers = new Headers({
+          ...corsHeadersFor(request),
+          "Content-Type": metadata?.mime || "application/octet-stream",
+          "X-Content-Type-Options": "nosniff",
+          "Content-Security-Policy": "sandbox",
+          "Cache-Control": "private, max-age=300",
+        });
+        if (download) {
+          const fname = download === "1" ? (metadata?.name || "file") : sanitizeFileName(download);
+          headers.set("Content-Disposition", `attachment; filename="${fname}"`);
+        }
+        return new Response(value, { status: 200, headers });
+      }
+
+      // Auth routes
+      if (request.method === "POST" && path === "/api/auth/signup") {
+        const body = await request.json().catch(() => null);
+        const email = String(body?.email || "").trim().toLowerCase();
+        const password = String(body?.password || "");
+        if (!email || !email.includes("@")) return errorJson(request, "Valid email is required.", 400);
+        if (password.length < 8) return errorJson(request, "Use at least 8 characters for your password.", 400);
+
+        const existing = await env.DB.prepare("SELECT id, password_hash FROM users WHERE email = ?")
+          .bind(email)
+          .first();
+        if (existing) return errorJson(request, "An account with this email already exists.", 409);
+
+        const id = crypto.randomUUID();
+        const passwordHash = await hashPassword(password);
+        const now = new Date().toISOString();
+        await env.DB.prepare(
+          "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+          .bind(id, email, passwordHash, now)
+          .run();
+
+        const accessToken = await createSession(env, id);
+        return json(request, { session: { access_token: accessToken, user: { id, email } } }, 201);
+      }
+
+      if (request.method === "POST" && path === "/api/auth/signin") {
+        const body = await request.json().catch(() => null);
+        const email = String(body?.email || "").trim().toLowerCase();
+        const password = String(body?.password || "");
+        if (!email || !password) return errorJson(request, "Email and password are required.", 400);
+
+        let user = await env.DB.prepare("SELECT id, email, password_hash FROM users WHERE email = ?")
+          .bind(email)
+          .first();
+
+        if (user && user.password_hash !== MIGRATION_SENTINEL) {
+          const ok = await verifyPassword(password, user.password_hash);
+          if (!ok) return errorJson(request, "Invalid login credentials", 401);
+        } else {
+          const sbUser = await verifySupabaseBridge(env, email, password);
+          if (!sbUser) return errorJson(request, "Invalid login credentials", 401);
+          const newHash = await hashPassword(password);
+          const now = new Date().toISOString();
+          const byId = await env.DB.prepare("SELECT id FROM users WHERE id = ?").bind(sbUser.id).first();
+          if (byId) {
+            await env.DB.prepare("UPDATE users SET email = ?, password_hash = ? WHERE id = ?")
+              .bind(sbUser.email, newHash, sbUser.id)
+              .run();
+          } else {
+            await env.DB.prepare(
+              "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+            )
+              .bind(sbUser.id, sbUser.email, newHash, now)
+              .run();
+          }
+          user = { id: sbUser.id, email: sbUser.email };
+        }
+
+        const accessToken = await createSession(env, user.id);
+        return json(request, { session: { access_token: accessToken, user: { id: user.id, email: user.email } } });
+      }
+
+      const auth = await authenticate(request, env);
+
+      if (request.method === "POST" && path === "/api/auth/signout") {
+        if (auth) {
+          await env.DB.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(auth.tokenHash).run();
+        }
+        return json(request, { ok: true });
+      }
+
+      if (!auth) return errorJson(request, "Authentication required", 401);
+
+      if (request.method === "GET" && path === "/api/auth/me") {
+        return json(request, { user: auth.user });
+      }
+
+      // Notes sync
+      if (request.method === "GET" && path === "/api/notes") {
+        const ownRes = await env.DB.prepare(
+          `SELECT n.* FROM notes n
+           WHERE n.user_id = ?
+              OR (n.workspace_id IS NOT NULL AND EXISTS (
+                    SELECT 1 FROM workspace_members wm
+                    WHERE wm.workspace_id = n.workspace_id AND wm.user_id = ?
+                  ))
+           ORDER BY n.updated_at ASC, n.id ASC`,
+        )
+          .bind(auth.user.id, auth.user.id)
+          .all();
+
+        const grantedRes = await env.DB.prepare(
+          `SELECT n.id, n.user_id, n.title, n.body, n.tags, n.is_pinned, n.is_archived,
+                  n.lock_hash, n.reminder_at, n.folder, n.workspace_id, n.deleted_at,
+                  n.created_at, n.updated_at, u.email AS owner_email, g.group_name AS explicit_group,
+                  sa.group_name AS auto_group
+           FROM note_grants g
+           JOIN notes n ON n.id = g.note_id
+           JOIN users u ON u.id = n.user_id
+           LEFT JOIN share_autogroups sa ON sa.recipient_id = ? AND sa.owner_email = u.email
+           WHERE g.grantee_id = ? AND n.deleted_at IS NULL`,
+        )
+          .bind(auth.user.id, auth.user.id)
+          .all();
+
+        const ownRows = (ownRes.results || []).map(serializeNoteRow);
+        const grantedRows = [];
+        const owners = [];
+        const groups = [];
+
+        for (const r of grantedRes.results || []) {
+          const isLocked = Boolean(r.lock_hash);
+          grantedRows.push({
+            id: r.id,
+            user_id: r.user_id,
+            title: isLocked ? "" : r.title,
+            body: isLocked ? null : r.body,
+            tags: parseTags(r.tags),
+            is_pinned: Boolean(r.is_pinned),
+            is_archived: Boolean(r.is_archived),
+            is_locked: isLocked,
+            reminder_at: r.reminder_at ?? null,
+            folder: r.folder ?? "",
+            workspace_id: r.workspace_id ?? null,
+            deleted_at: r.deleted_at ?? null,
+            created_at: r.created_at,
+            updated_at: r.updated_at,
+          });
+          if (r.owner_email && !r.owner_email.endsWith("@migrated.local")) {
+            owners.push({ note_id: r.id, owner_email: r.owner_email });
+          }
+          const effectiveGroup = r.explicit_group || r.auto_group || "";
+          if (effectiveGroup) {
+            groups.push({ note_id: r.id, group_name: effectiveGroup });
+          }
+        }
+
+        return json(request, { ownRows, grantedRows, shareMeta: { owners, groups } });
+      }
+
+      const noteMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)$/i);
+      if (request.method === "PUT" && noteMatch) {
+        const noteId = noteMatch[1];
+        const row = await request.json().catch(() => null);
+        if (!row || row.id !== noteId) return errorJson(request, "Invalid note payload", 400);
+        if (String(row.body || "").length > MAX_NOTE_BODY_CHARS) {
+          return errorJson(request, "Note body exceeds 5MB limit", 413);
+        }
+
+        const existing = await env.DB.prepare("SELECT id, user_id, workspace_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+
+        const targetWs = row.lock_hash ? null : (row.workspace_id ?? null);
+        if (targetWs && !(await isWorkspaceMember(env, targetWs, auth.user.id))) {
+          return errorJson(request, "Not a member of target workspace", 403);
+        }
+
+        if (existing) {
+          const canEdit =
+            existing.user_id === auth.user.id ||
+            (existing.workspace_id && (await isWorkspaceMember(env, existing.workspace_id, auth.user.id)));
+          if (!canEdit) return errorJson(request, "You cannot edit this note", 403);
+          if (row.user_id !== existing.user_id) {
+            return errorJson(request, "Cannot reassign note author", 403);
+          }
+        } else {
+          if (row.user_id !== auth.user.id) {
+            return errorJson(request, "Cannot create note for another user", 403);
+          }
+        }
+
+        await env.DB.prepare(
+          `INSERT INTO notes (
+             id, user_id, title, body, tags, is_pinned, is_archived, lock_hash,
+             reminder_at, folder, workspace_id, deleted_at, created_at, updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+           ON CONFLICT(id) DO UPDATE SET
+             title = excluded.title,
+             body = excluded.body,
+             tags = excluded.tags,
+             is_pinned = excluded.is_pinned,
+             is_archived = excluded.is_archived,
+             lock_hash = excluded.lock_hash,
+             reminder_at = excluded.reminder_at,
+             folder = excluded.folder,
+             workspace_id = excluded.workspace_id,
+             deleted_at = excluded.deleted_at,
+             updated_at = excluded.updated_at`,
+        )
+          .bind(
+            noteId,
+            existing ? existing.user_id : auth.user.id,
+            String(row.title ?? "").slice(0, 500),
+            String(row.body ?? ""),
+            JSON.stringify(Array.isArray(row.tags) ? row.tags.slice(0, 20) : []),
+            row.is_pinned ? 1 : 0,
+            row.is_archived ? 1 : 0,
+            row.lock_hash ?? null,
+            row.reminder_at ?? null,
+            String(row.folder ?? "").slice(0, 60),
+            targetWs,
+            row.deleted_at ?? null,
+            row.created_at,
+            row.updated_at,
+          )
+          .run();
+
+        const saved = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
+        return json(request, { note: serializeNoteRow(saved) });
+      }
+
+      const softDelMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/soft-delete$/i);
+      if (request.method === "PATCH" && softDelMatch) {
+        const noteId = softDelMatch[1];
+        const row = await request.json().catch(() => null);
+        const existing = await env.DB.prepare("SELECT id, user_id, workspace_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!existing) return errorJson(request, "Note not found", 404);
+
+        const canEdit =
+          existing.user_id === auth.user.id ||
+          (existing.workspace_id && (await isWorkspaceMember(env, existing.workspace_id, auth.user.id)));
+        if (!canEdit) return errorJson(request, "You cannot delete this note", 403);
+
+        const targetWs = row?.lock_hash ? null : (row?.workspace_id ?? existing.workspace_id ?? null);
+        await env.DB.prepare(
+          `UPDATE notes SET
+             title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
+             lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
+             deleted_at = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+          .bind(
+            String(row?.title ?? "").slice(0, 500),
+            String(row?.body ?? ""),
+            JSON.stringify(Array.isArray(row?.tags) ? row.tags.slice(0, 20) : []),
+            row?.is_pinned ? 1 : 0,
+            row?.is_archived ? 1 : 0,
+            row?.lock_hash ?? null,
+            row?.reminder_at ?? null,
+            String(row?.folder ?? "").slice(0, 60),
+            targetWs,
+            row?.deleted_at ?? new Date().toISOString(),
+            row?.updated_at ?? new Date().toISOString(),
+            noteId,
+          )
+          .run();
+
+        const saved = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
+        return json(request, { note: serializeNoteRow(saved) });
+      }
+
+      if (request.method === "DELETE" && noteMatch) {
+        const noteId = noteMatch[1];
+        const existing = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!existing) return json(request, { ok: true });
+        if (existing.user_id !== auth.user.id) {
+          return errorJson(request, "Only the owner can permanently delete this note", 403);
+        }
+        const atts = await env.DB.prepare("SELECT path FROM note_attachments WHERE note_id = ?")
+          .bind(noteId)
+          .all();
+        for (const att of atts.results || []) {
+          if (att.path) await env.ATTACHMENTS_KV.delete(`att:${att.path}`);
+        }
+        await env.DB.prepare("DELETE FROM notes WHERE id = ?").bind(noteId).run();
+        return json(request, { ok: true });
+      }
+
+      // Workspaces
+      if (request.method === "GET" && path === "/api/workspaces") {
+        const res = await env.DB.prepare(
+          `SELECT w.id AS workspace_id, w.name, wm.role
+           FROM workspace_members wm
+           JOIN workspaces w ON w.id = wm.workspace_id
+           WHERE wm.user_id = ?
+           ORDER BY w.created_at ASC`,
+        )
+          .bind(auth.user.id)
+          .all();
+        return json(request, { workspaces: res.results || [] });
+      }
+
+      if (request.method === "POST" && path === "/api/workspaces") {
+        const body = await request.json().catch(() => null);
+        const name = String(body?.name || "").trim().slice(0, 80);
+        if (!name) return errorJson(request, "Workspace name is required", 400);
+        const id = crypto.randomUUID();
+        const now = new Date().toISOString();
+        await env.DB.prepare(
+          "INSERT INTO workspaces (id, name, owner_id, created_at) VALUES (?, ?, ?, ?)",
+        )
+          .bind(id, name, auth.user.id, now)
+          .run();
+        await env.DB.prepare(
+          "INSERT INTO workspace_members (workspace_id, user_id, role, created_at) VALUES (?, ?, 'owner', ?)",
+        )
+          .bind(id, auth.user.id, now)
+          .run();
+        return json(request, { id }, 201);
+      }
+
+      const wsMatch = path.match(/^\/api\/workspaces\/([0-9a-f-]+)$/i);
+      if (request.method === "PATCH" && wsMatch) {
+        const wsId = wsMatch[1];
+        const role = await getWorkspaceRole(env, wsId, auth.user.id);
+        if (role !== "owner") return errorJson(request, "Only the workspace owner can rename it", 403);
+        const body = await request.json().catch(() => null);
+        const name = String(body?.name || "").trim().slice(0, 80);
+        if (!name) return errorJson(request, "Workspace name is required", 400);
+        await env.DB.prepare("UPDATE workspaces SET name = ? WHERE id = ?").bind(name, wsId).run();
+        return json(request, { ok: true });
+      }
+
+      if (request.method === "DELETE" && wsMatch) {
+        const wsId = wsMatch[1];
+        const role = await getWorkspaceRole(env, wsId, auth.user.id);
+        if (role !== "owner") return errorJson(request, "Only the workspace owner can delete it", 403);
+        await env.DB.prepare("UPDATE notes SET workspace_id = NULL WHERE workspace_id = ?").bind(wsId).run();
+        await env.DB.prepare("DELETE FROM workspaces WHERE id = ?").bind(wsId).run();
+        return json(request, { ok: true });
+      }
+
+      const wsMembersMatch = path.match(/^\/api\/workspaces\/([0-9a-f-]+)\/members$/i);
+      if (request.method === "GET" && wsMembersMatch) {
+        const wsId = wsMembersMatch[1];
+        if (!(await isWorkspaceMember(env, wsId, auth.user.id))) {
+          return errorJson(request, "Not a workspace member", 403);
+        }
+        const res = await env.DB.prepare(
+          `SELECT wm.user_id, u.email, wm.role
+           FROM workspace_members wm
+           JOIN users u ON u.id = wm.user_id
+           WHERE wm.workspace_id = ?
+           ORDER BY wm.created_at ASC`,
+        )
+          .bind(wsId)
+          .all();
+        return json(request, { members: res.results || [] });
+      }
+
+      const wsInvitesMatch = path.match(/^\/api\/workspaces\/([0-9a-f-]+)\/invites$/i);
+      if (request.method === "POST" && wsInvitesMatch) {
+        const wsId = wsInvitesMatch[1];
+        const role = await getWorkspaceRole(env, wsId, auth.user.id);
+        if (role !== "owner") return errorJson(request, "Only the workspace owner can invite members", 403);
+        const body = await request.json().catch(() => null);
+        const email = String(body?.email || "").trim().toLowerCase();
+        if (!email || !email.includes("@")) return errorJson(request, "Valid email is required", 400);
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO workspace_invites (workspace_id, email, inviter_id, created_at)
+           VALUES (?, ?, ?, ?)`,
+        )
+          .bind(wsId, email, auth.user.id, new Date().toISOString())
+          .run();
+        return json(request, { ok: true });
+      }
+
+      const wsRemoveMemberMatch = path.match(/^\/api\/workspaces\/([0-9a-f-]+)\/members\/([0-9a-f-]+)$/i);
+      if (request.method === "DELETE" && wsRemoveMemberMatch) {
+        const [, wsId, targetUserId] = wsRemoveMemberMatch;
+        const role = await getWorkspaceRole(env, wsId, auth.user.id);
+        if (role !== "owner") return errorJson(request, "Only the workspace owner can remove members", 403);
+        if (targetUserId === auth.user.id) return errorJson(request, "Owner cannot be removed", 400);
+        await env.DB.prepare(
+          "DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+        )
+          .bind(wsId, targetUserId)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      const wsLeaveMatch = path.match(/^\/api\/workspaces\/([0-9a-f-]+)\/leave$/i);
+      if (request.method === "POST" && wsLeaveMatch) {
+        const wsId = wsLeaveMatch[1];
+        const role = await getWorkspaceRole(env, wsId, auth.user.id);
+        if (!role) return errorJson(request, "Not a workspace member", 403);
+        if (role === "owner") return errorJson(request, "Owner cannot leave workspace", 400);
+        await env.DB.prepare(
+          "DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
+        )
+          .bind(wsId, auth.user.id)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      if (request.method === "GET" && path === "/api/workspace-invites") {
+        const res = await env.DB.prepare(
+          `SELECT wi.workspace_id, w.name, u.email AS inviter_email
+           FROM workspace_invites wi
+           JOIN workspaces w ON w.id = wi.workspace_id
+           JOIN users u ON u.id = wi.inviter_id
+           WHERE wi.email = ?`,
+        )
+          .bind(auth.user.email.toLowerCase())
+          .all();
+        return json(request, { invites: res.results || [] });
+      }
+
+      const acceptInvMatch = path.match(/^\/api\/workspace-invites\/([0-9a-f-]+)\/accept$/i);
+      if (request.method === "POST" && acceptInvMatch) {
+        const wsId = acceptInvMatch[1];
+        const email = auth.user.email.toLowerCase();
+        const inv = await env.DB.prepare(
+          "SELECT 1 AS ok FROM workspace_invites WHERE workspace_id = ? AND email = ?",
+        )
+          .bind(wsId, email)
+          .first();
+        if (!inv) return errorJson(request, "Invite not found", 404);
+        await env.DB.prepare(
+          `INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created_at)
+           VALUES (?, ?, 'member', ?)`,
+        )
+          .bind(wsId, auth.user.id, new Date().toISOString())
+          .run();
+        await env.DB.prepare("DELETE FROM workspace_invites WHERE workspace_id = ? AND email = ?")
+          .bind(wsId, email)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      const declineInvMatch = path.match(/^\/api\/workspace-invites\/([0-9a-f-]+)\/decline$/i);
+      if (request.method === "POST" && declineInvMatch) {
+        const wsId = declineInvMatch[1];
+        await env.DB.prepare("DELETE FROM workspace_invites WHERE workspace_id = ? AND email = ?")
+          .bind(wsId, auth.user.email.toLowerCase())
+          .run();
+        return json(request, { ok: true });
+      }
+
+      // Note sharing & grants
+      const shareLinkMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/share-link$/i);
+      if (request.method === "POST" && shareLinkMatch) {
+        const noteId = shareLinkMatch[1];
+        const note = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!note || note.user_id !== auth.user.id) {
+          return errorJson(request, "Only the note owner can create a share link", 403);
+        }
+        const existing = await env.DB.prepare(
+          "SELECT token FROM note_shares WHERE note_id = ? AND revoked_at IS NULL LIMIT 1",
+        )
+          .bind(noteId)
+          .first();
+        if (existing?.token) return json(request, { token: existing.token });
+        const token = toHex(crypto.getRandomValues(new Uint8Array(18)));
+        await env.DB.prepare(
+          "INSERT INTO note_shares (id, note_id, owner_id, token, created_at) VALUES (?, ?, ?, ?, ?)",
+        )
+          .bind(crypto.randomUUID(), noteId, auth.user.id, token, new Date().toISOString())
+          .run();
+        return json(request, { token });
+      }
+
+      if (request.method === "DELETE" && shareLinkMatch) {
+        const noteId = shareLinkMatch[1];
+        const note = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!note || note.user_id !== auth.user.id) {
+          return errorJson(request, "Only the note owner can revoke a share link", 403);
+        }
+        await env.DB.prepare(
+          "UPDATE note_shares SET revoked_at = ? WHERE note_id = ? AND revoked_at IS NULL",
+        )
+          .bind(new Date().toISOString(), noteId)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      const grantsMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/grants$/i);
+      if (request.method === "GET" && grantsMatch) {
+        const noteId = grantsMatch[1];
+        const note = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!note || note.user_id !== auth.user.id) {
+          return errorJson(request, "Only the note owner can view grants", 403);
+        }
+        const res = await env.DB.prepare(
+          `SELECT g.grantee_id, u.email
+           FROM note_grants g
+           JOIN users u ON u.id = g.grantee_id
+           WHERE g.note_id = ?`,
+        )
+          .bind(noteId)
+          .all();
+        return json(request, { grants: res.results || [] });
+      }
+
+      if (request.method === "POST" && grantsMatch) {
+        const noteId = grantsMatch[1];
+        const note = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!note || note.user_id !== auth.user.id) {
+          return errorJson(request, "Only the note owner can share this note", 403);
+        }
+        const body = await request.json().catch(() => null);
+        const email = String(body?.email || "").trim().toLowerCase();
+        const target = await env.DB.prepare("SELECT id FROM users WHERE email = ?").bind(email).first();
+        if (target && target.id !== auth.user.id) {
+          await env.DB.prepare(
+            "INSERT OR IGNORE INTO note_grants (note_id, grantee_id, group_name, created_at) VALUES (?, ?, '', ?)",
+          )
+            .bind(noteId, target.id, new Date().toISOString())
+            .run();
+        }
+        return json(request, { ok: true });
+      }
+
+      const revokeGrantMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/grants\/([0-9a-f-]+)$/i);
+      if (request.method === "DELETE" && revokeGrantMatch) {
+        const [, noteId, granteeId] = revokeGrantMatch;
+        const note = await env.DB.prepare("SELECT id, user_id FROM notes WHERE id = ?")
+          .bind(noteId)
+          .first();
+        if (!note || note.user_id !== auth.user.id) {
+          return errorJson(request, "Only the note owner can revoke access", 403);
+        }
+        await env.DB.prepare("DELETE FROM note_grants WHERE note_id = ? AND grantee_id = ?")
+          .bind(noteId, granteeId)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      const sharedGroupMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/shared-group$/i);
+      if (request.method === "PUT" && sharedGroupMatch) {
+        const noteId = sharedGroupMatch[1];
+        const body = await request.json().catch(() => null);
+        const group = String(body?.group || "").trim().slice(0, 60);
+        await env.DB.prepare(
+          "UPDATE note_grants SET group_name = ? WHERE note_id = ? AND grantee_id = ?",
+        )
+          .bind(group, noteId, auth.user.id)
+          .run();
+        return json(request, { ok: true });
+      }
+
+      if (request.method === "PUT" && path === "/api/share-autogroups") {
+        const body = await request.json().catch(() => null);
+        const ownerEmail = String(body?.ownerEmail || "").trim().toLowerCase();
+        const group = String(body?.group || "").trim().slice(0, 60);
+        if (!ownerEmail) return errorJson(request, "ownerEmail is required", 400);
+        if (!group) {
+          await env.DB.prepare(
+            "DELETE FROM share_autogroups WHERE recipient_id = ? AND owner_email = ?",
+          )
+            .bind(auth.user.id, ownerEmail)
+            .run();
+        } else {
+          await env.DB.prepare(
+            `INSERT INTO share_autogroups (recipient_id, owner_email, group_name)
+             VALUES (?, ?, ?)
+             ON CONFLICT(recipient_id, owner_email) DO UPDATE SET group_name = excluded.group_name`,
+          )
+            .bind(auth.user.id, ownerEmail, group)
+            .run();
+        }
+        return json(request, { ok: true });
+      }
+
+      // Attachments
+      const attListMatch = path.match(/^\/api\/notes\/([0-9a-f-]+)\/attachments$/i);
+      if (request.method === "GET" && attListMatch) {
+        const noteId = attListMatch[1];
+        const perm = await canReadNote(env, noteId, auth.user.id);
+        if (!perm.allowed) return errorJson(request, "Forbidden", 403);
+        const res = await env.DB.prepare(
+          `SELECT id, note_id, user_id, path, name, mime, size_bytes, created_at
+           FROM note_attachments
+           WHERE note_id = ?
+           ORDER BY created_at ASC`,
+        )
+          .bind(noteId)
+          .all();
+        return json(request, { attachments: res.results || [] });
+      }
+
+      if (request.method === "POST" && attListMatch) {
+        const noteId = attListMatch[1];
+        const perm = await canReadNote(env, noteId, auth.user.id);
+        if (!perm.canEdit) return errorJson(request, "You cannot attach files to this note.", 403);
+
+        const form = await request.formData().catch(() => null);
+        const file = form?.get("file");
+        const rawName = String(form?.get("name") || file?.name || "file");
+        if (!file || typeof file.arrayBuffer !== "function") {
+          return errorJson(request, "Missing file payload", 400);
+        }
+        if (file.size > MAX_ATTACHMENT_BYTES) {
+          return errorJson(request, "File exceeds 25 MB limit", 413);
+        }
+        const safeName = sanitizeFileName(rawName);
+        const contentType = safeAttachmentMime(file.type, safeName);
+        const attId = crypto.randomUUID();
+        const attPath = `${auth.user.id}/${noteId}/${attId}-${safeName}`;
+        const now = new Date().toISOString();
+
+        const bytes = await file.arrayBuffer();
+        await env.ATTACHMENTS_KV.put(`att:${attPath}`, bytes, {
+          metadata: { mime: contentType, name: safeName },
+        });
+        await env.DB.prepare(
+          `INSERT INTO note_attachments (id, note_id, user_id, path, name, mime, size_bytes, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+          .bind(attId, noteId, auth.user.id, attPath, safeName, contentType, file.size, now)
+          .run();
+
+        return json(
+          request,
+          {
+            attachment: {
+              id: attId,
+              note_id: noteId,
+              user_id: auth.user.id,
+              path: attPath,
+              name: safeName,
+              mime: contentType,
+              size_bytes: file.size,
+              created_at: now,
+            },
+          },
+          201,
+        );
+      }
+
+      const attDelMatch = path.match(/^\/api\/attachments\/([0-9a-f-]+)$/i);
+      if (request.method === "DELETE" && attDelMatch) {
+        const attId = attDelMatch[1];
+        const row = await env.DB.prepare(
+          `SELECT a.id, a.path, a.user_id, n.user_id AS note_owner_id
+           FROM note_attachments a
+           JOIN notes n ON n.id = a.note_id
+           WHERE a.id = ?`,
+        )
+          .bind(attId)
+          .first();
+        if (!row) return errorJson(request, "Attachment not found", 404);
+        if (row.user_id !== auth.user.id && row.note_owner_id !== auth.user.id) {
+          return errorJson(request, "Only the attachment uploader or note owner can delete this attachment", 403);
+        }
+        await env.ATTACHMENTS_KV.delete(`att:${row.path}`);
+        await env.DB.prepare("DELETE FROM note_attachments WHERE id = ?").bind(attId).run();
+        return json(request, { ok: true });
+      }
+
+      if (request.method === "POST" && path === "/api/attachments/sign") {
+        const body = await request.json().catch(() => null);
+        const attPath = String(body?.path || "");
+        const expiresSeconds = Math.min(86400, Math.max(60, Number(body?.expiresSeconds || 3600)));
+        const download = body?.download ? (typeof body.download === "string" ? body.download : "1") : "";
+        const row = await env.DB.prepare("SELECT note_id FROM note_attachments WHERE path = ?")
+          .bind(attPath)
+          .first();
+        if (!row) return errorJson(request, "Attachment not found", 404);
+        const perm = await canReadNote(env, row.note_id, auth.user.id);
+        if (!perm.allowed) return errorJson(request, "Forbidden", 403);
+
+        const exp = Math.floor(Date.now() / 1000) + expiresSeconds;
+        const sig = await signAttachmentUrl(env, attPath, exp, download);
+        const params = new URLSearchParams({ path: attPath, exp: String(exp), sig });
+        if (download) params.set("download", download);
+        return json(request, { signedUrl: `${url.origin}/api/attachments/file?${params.toString()}` });
+      }
+
+      return errorJson(request, "Not found", 404);
+    } catch (err) {
+      return errorJson(request, err instanceof Error ? err.message : "Internal server error", 500);
+    }
+  },
+};

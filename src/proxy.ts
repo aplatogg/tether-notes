@@ -37,10 +37,10 @@ export function proxy(request: NextRequest) {
     `script-src ${scriptSrc}`,
     // Inline styles remain: Next and the editor emit style attributes.
     "style-src 'self' 'unsafe-inline'",
-    // Attachment previews and voice notes load from private Supabase Storage
-    // signed URLs; arbitrary third-party tracking pixel hosts remain blocked.
-    "img-src 'self' data: blob: https://*.supabase.co",
-    "media-src 'self' data: blob: https://*.supabase.co",
+    // Attachment previews and voice notes load from private signed URLs on the
+    // backend origin; arbitrary third-party tracking pixel hosts remain blocked.
+    "img-src 'self' data: blob: https://*.supabase.co https://tether-api.halfeast-mail-d868ddc3.workers.dev",
+    "media-src 'self' data: blob: https://*.supabase.co https://tether-api.halfeast-mail-d868ddc3.workers.dev",
     "font-src 'self' data:",
     // BYOK AI summary posts to the user's own OpenAI-compatible endpoint, so any
     // https origin (or local loopback Ollama/LM Studio) must be allowed.

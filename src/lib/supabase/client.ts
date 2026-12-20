@@ -1,5 +1,5 @@
-import { createClient, type SupabaseClient } from "@supabase/supabase-js";
-import { readSupabaseConfig } from "./config";
+import type { SupabaseClient } from "@supabase/supabase-js";
+import { CloudflareTetherClient, readCloudflareApiUrl } from "@/lib/cloudflare/client";
 
 let browserClient: SupabaseClient | null | undefined;
 
@@ -12,15 +12,9 @@ export function getSupabaseBrowserClient(): SupabaseClient | null {
     return browserClient;
   }
 
-  const config = readSupabaseConfig();
-  browserClient = config
-    ? createClient(config.url, config.anonKey, {
-        auth: {
-          persistSession: true,
-          autoRefreshToken: true,
-          detectSessionInUrl: true,
-        },
-      })
+  const apiUrl = readCloudflareApiUrl();
+  browserClient = apiUrl
+    ? (new CloudflareTetherClient(apiUrl) as unknown as SupabaseClient)
     : null;
 
   return browserClient;

@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "@supabase/supabase-js";
+import { isCloudflareClient } from "@/lib/cloudflare/client";
 
 export interface SharedNote {
   id: string;
@@ -18,6 +19,13 @@ export async function createShareLink(
   noteId: string,
   ownerId: string,
 ): Promise<string> {
+  if (isCloudflareClient(client)) {
+    const res = await client.request<{ token: string }>(
+      `/api/notes/${encodeURIComponent(noteId)}/share-link`,
+      { method: "POST" },
+    );
+    return res.token;
+  }
   const existing = await client
     .from("note_shares")
     .select("token")
@@ -39,6 +47,12 @@ export async function createShareLink(
 }
 
 export async function revokeShareLink(client: SupabaseClient, noteId: string): Promise<void> {
+  if (isCloudflareClient(client)) {
+    await client.request(`/api/notes/${encodeURIComponent(noteId)}/share-link`, {
+      method: "DELETE",
+    });
+    return;
+  }
   const { error } = await client
     .from("note_shares")
     .update({ revoked_at: new Date().toISOString() })
@@ -52,6 +66,26 @@ export async function fetchSharedNote(
   client: SupabaseClient,
   token: string,
 ): Promise<SharedNote | null> {
+  if (isCloudflareClient(client)) {
+    const res = await client.request<{
+      note: {
+        id: string;
+        title: string;
+        body: string | null;
+        updated_at: string;
+        is_locked: boolean;
+      } | null;
+    }>(`/api/shared/${encodeURIComponent(token)}`, { method: "GET" }, false);
+    if (!res.note) return null;
+    const isLocked = res.note.is_locked === true;
+    return {
+      id: res.note.id,
+      title: isLocked ? "" : (res.note.title ?? ""),
+      body: isLocked ? null : res.note.body,
+      updatedAt: res.note.updated_at,
+      isLocked,
+    };
+  }
   const { data, error } = await client.rpc("shared_note", { p_token: token });
   if (error) throw new Error(error.message);
 
@@ -78,6 +112,15 @@ export async function listNoteGrants(
   client: SupabaseClient,
   noteId: string,
 ): Promise<NoteGrantEntry[]> {
+  if (isCloudflareClient(client)) {
+    const res = await client.request<{
+      grants: Array<{ grantee_id: string; email: string }>;
+    }>(`/api/notes/${encodeURIComponent(noteId)}/grants`, { method: "GET" });
+    return (res.grants ?? []).map((row) => ({
+      granteeId: row.grantee_id,
+      email: row.email,
+    }));
+  }
   const { data, error } = await client.rpc("note_grant_emails", { p_note_id: noteId });
   if (error) throw new Error(error.message);
 
@@ -93,6 +136,13 @@ export async function grantNoteToEmail(
   noteId: string,
   email: string,
 ): Promise<void> {
+  if (isCloudflareClient(client)) {
+    await client.request(`/api/notes/${encodeURIComponent(noteId)}/grants`, {
+      method: "POST",
+      body: JSON.stringify({ email: email.trim() }),
+    });
+    return;
+  }
   const { error } = await client.rpc("share_note_with_email", {
     p_note_id: noteId,
     p_email: email.trim(),
@@ -106,6 +156,13 @@ export async function revokeNoteGrant(
   noteId: string,
   granteeId: string,
 ): Promise<void> {
+  if (isCloudflareClient(client)) {
+    await client.request(
+      `/api/notes/${encodeURIComponent(noteId)}/grants/${encodeURIComponent(granteeId)}`,
+      { method: "DELETE" },
+    );
+    return;
+  }
   const { error } = await client.rpc("revoke_note_share", {
     p_note_id: noteId,
     p_grantee_id: granteeId,

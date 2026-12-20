@@ -1,0 +1,16 @@
+name = "tether-api"
+main = "src/index.js"
+compatibility_date = "2026-01-01"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "tether_notes_db"
+database_id = "8230502b-23f2-4007-ae3f-da7e9205b4ed"
+
+[[kv_namespaces]]
+binding = "ATTACHMENTS_KV"
+id = "fb642a0c11cb4eb6a37e94d513ec9d4b"
+
+[vars]
+SUPABASE_AUTH_BRIDGE_URL = "https://xfvhggkrpjsltmxnlagt.supabase.co"
+SUPABASE_AUTH_BRIDGE_ANON_KEY = "sb_publishable_PCjnNbP5CAXvT2c330DAbA_-PJA5OAH"
