@@ -4,7 +4,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { CloudflareSession, CloudflareTetherClient } from "@/lib/cloudflare/client";
 import { ArrowUpRight, Check, LoaderCircle } from "lucide-react";
 import { useNotesWorkspace } from "@/hooks/use-notes-workspace";
-import { DEFAULT_GROUP, displayTitle } from "@/lib/notes/model";
+import { DEFAULT_GROUP, displayTitle, sortNotes } from "@/lib/notes/model";
 import { miniPrefillFromSearch } from "@/lib/notes/mini";
 import { bodyToPlainText, isHtmlBody } from "@/lib/notes/rich";
 import { installDesktopClipboardBridge } from "@/lib/notes/clipboard";
@@ -17,7 +17,7 @@ const isTauri = () =>
 function hasRichHtmlContent(body: string): boolean {
   return (
     isHtmlBody(body) &&
-    /<(?:img|audio|table|ul|ol|pre|blockquote|mark|a|strong|em|u|s|code|h1|h2|h3|div\s+data-type=)/i.test(
+    /<(?:img|audio|table|ul|ol|pre|blockquote|mark|a|strong|em|u|s|code|h1|h2|h3|h4|hr|div\s+data-type=)/i.test(
       body,
     )
   );
@@ -73,9 +73,11 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
     textareaRef.current?.focus();
   }, []);
 
-  const recent = (workspace.notes ?? [])
-    .filter((note) => !note.deletedAt && !note.lockHash && (!note.shared || Boolean(note.workspaceId)))
-    .slice(0, 3);
+  const recent = sortNotes(
+    (workspace.notes ?? []).filter(
+      (note) => !note.deletedAt && !note.lockHash && (!note.shared || Boolean(note.workspaceId)),
+    ),
+  ).slice(0, 3);
 
   async function save(noteId?: string) {
     const value = text.trim();
@@ -204,7 +206,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
                   }
                   const plain = isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;
                   const combined = [note.title.trim(), plain.trim()].filter(Boolean).join("\n");
-                  setText(combined || displayTitle(note));
+                  setText(combined);
                   setEditingNoteId(note.id);
                   textareaRef.current?.focus();
                 }}
@@ -227,25 +229,38 @@ export default function MiniPage() {
   useEffect(() => installDesktopClipboardBridge(), []);
 
   useEffect(() => {
+    let active = true;
     const activeClient = getCloudflareBrowserClient();
     // Client resolution is a browser-only external system, so it runs after mount.
     queueMicrotask(() => {
+      if (!active) return;
       setClient(activeClient);
       if (!activeClient) setSessionReady(true);
     });
-    if (!activeClient) return;
+    if (!activeClient) {
+      return () => {
+        active = false;
+      };
+    }
 
     void activeClient.auth
       .getSession()
       .then(({ data }) => {
+        if (!active) return;
         setSession(data.session);
       })
-      .finally(() => setSessionReady(true));
+      .finally(() => {
+        if (active) setSessionReady(true);
+      });
     const { data } = activeClient.auth.onAuthStateChange((_event, next) => {
+      if (!active) return;
       setSession(next);
       setSessionReady(true);
     });
-    return () => data.subscription.unsubscribe();
+    return () => {
+      active = false;
+      data.subscription.unsubscribe();
+    };
   }, []);
 
   if (client === undefined || !sessionReady) {

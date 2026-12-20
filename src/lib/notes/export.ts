@@ -205,12 +205,20 @@ const exportFileSchema = z.object({
   notes: z.array(z.unknown()),
 });
 
+const exportUtf8Encoder = new TextEncoder();
+
 const importNoteSchema = z
   .object({
     id: z.string().min(1),
     userId: z.string().min(1).nullable(),
     title: z.string().max(500),
-    body: z.string().max(1_800_000),
+    body: z
+      .string()
+      .max(1_800_000)
+      .refine(
+        (value) => value.length <= 600_000 || exportUtf8Encoder.encode(value).byteLength <= 1_800_000,
+        "Note body exceeds 1.8 MB sync limit",
+      ),
     tags: z.array(z.string().max(50)).max(20),
     isPinned: z.boolean(),
     isArchived: z.boolean(),

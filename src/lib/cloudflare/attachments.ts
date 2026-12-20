@@ -51,14 +51,17 @@ export async function listAttachments(
 }
 
 const ACTIVE_MIME_RE = /(?:html|svg|xml|javascript|ecmascript)/i;
-const ACTIVE_EXT_RE = /\.(?:html?|svg|xhtml|xml|m?js)$/i;
+const ACTIVE_EXT_RE = /\.(?:html?|svgz?|xhtml|xht|shtml|mhtml?|xml|m?js)$/i;
+const RFC_MIME_RE = /^[a-z0-9!#$&^_.+-]+\/[a-z0-9!#$&^_.+-]+$/;
 
 export function safeAttachmentMime(
   rawMime: string | null | undefined,
   fileName?: string,
 ): string {
   const base = String(rawMime ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
-  if (!base || ACTIVE_MIME_RE.test(base)) return "application/octet-stream";
+  if (!base || !RFC_MIME_RE.test(base) || ACTIVE_MIME_RE.test(base)) {
+    return "application/octet-stream";
+  }
   if (fileName && ACTIVE_EXT_RE.test(fileName.trim())) return "application/octet-stream";
   return base;
 }

@@ -24,7 +24,7 @@ export const metadata: Metadata = {
   openGraph: {
     title: "Tether Notes — Local-First Notes & Team Workspaces",
     description:
-      "Write offline in local storage, synchronize in real time across devices, and protect team knowledge with PostgreSQL row-level security.",
+      "Write offline in local storage, synchronize across devices with Cloudflare D1, and protect private notes with end-to-end PIN encryption.",
     url: "https://tethernotes.me",
     siteName: "Tether Notes",
     type: "website",

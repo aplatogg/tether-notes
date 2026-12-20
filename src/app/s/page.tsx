@@ -15,20 +15,24 @@ function SharedNoteView() {
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
+    let active = true;
     queueMicrotask(() => {
+      if (!active) return;
       setError(null);
       setNote(undefined);
     });
 
     if (!token) {
       queueMicrotask(() => {
+        if (!active) return;
         setError("This share link is missing its token.");
         setNote(null);
       });
-      return;
+      return () => {
+        active = false;
+      };
     }
 
-    let active = true;
     const client = getCloudflareBrowserClient();
 
     if (!client) {

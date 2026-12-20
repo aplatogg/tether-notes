@@ -10,6 +10,18 @@ import { NextResponse, type NextRequest } from "next/server";
  * CSP stays static in src-tauri/tauri.conf.json. The web deployment is the
  * only place user-supplied HTML can reach a browser from another party.
  */
+const DEFAULT_API_ORIGIN = "https://tether-api.halfeast-mail-d868ddc3.workers.dev";
+
+function resolveApiOrigin(): string {
+  const raw = process.env.NEXT_PUBLIC_TETHER_API_URL?.trim();
+  if (!raw) return DEFAULT_API_ORIGIN;
+  try {
+    return new URL(raw).origin;
+  } catch {
+    return DEFAULT_API_ORIGIN;
+  }
+}
+
 const isDevelopment = process.env.NODE_ENV === "development";
 
 function createNonce(): string {
@@ -32,6 +44,7 @@ export function proxy(request: NextRequest) {
     ...(isDevelopment ? ["'unsafe-eval'"] : []),
   ].join(" ");
 
+  const apiOrigin = resolveApiOrigin();
   const contentSecurityPolicy = [
     "default-src 'self'",
     `script-src ${scriptSrc}`,
@@ -39,8 +52,8 @@ export function proxy(request: NextRequest) {
     "style-src 'self' 'unsafe-inline'",
     // Attachment previews and voice notes load from private signed URLs on the
     // backend origin; arbitrary third-party tracking pixel hosts remain blocked.
-    "img-src 'self' data: blob: https://tether-api.halfeast-mail-d868ddc3.workers.dev",
-    "media-src 'self' data: blob: https://tether-api.halfeast-mail-d868ddc3.workers.dev",
+    `img-src 'self' data: blob: ${apiOrigin}`,
+    `media-src 'self' data: blob: ${apiOrigin}`,
     "font-src 'self' data:",
     // BYOK AI summary posts to the user's own OpenAI-compatible endpoint, so any
     // https origin (or local loopback Ollama/LM Studio) must be allowed.
@@ -65,5 +78,7 @@ export function proxy(request: NextRequest) {
 export const config = {
   // Static assets and the service worker carry no user HTML; skipping them
   // avoids pinning a nonce onto cached build files.
-  matcher: ["/((?!_next/static|_next/image|favicon.ico|icons/|sw.js|workbox).*)"],
+  matcher: [
+    "/((?!_next/static|_next/image|favicon\\.ico|icon(?:-[^/]+)?\\.(?:png|svg)|apple-touch-icon\\.png|manifest\\.webmanifest|robots\\.txt|sitemap\\.xml|sw\\.js|workbox).*)",
+  ],
 };

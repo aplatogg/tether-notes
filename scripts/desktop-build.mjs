@@ -57,13 +57,18 @@ for (const file of htmlFiles) {
   }
 }
 
-const apiOrigin = (
-  process.env.NEXT_PUBLIC_TETHER_API_URL ||
-  "https://tether-api.halfeast-mail-d868ddc3.workers.dev"
-).replace(/\/+$/u, "");
+const DEFAULT_API_ORIGIN = "https://tether-api.halfeast-mail-d868ddc3.workers.dev";
+let apiOrigin = DEFAULT_API_ORIGIN;
+try {
+  const raw = process.env.NEXT_PUBLIC_TETHER_API_URL?.trim();
+  if (raw) apiOrigin = new URL(raw).origin;
+} catch {
+  apiOrigin = DEFAULT_API_ORIGIN;
+}
 
+const isAndroidBuild = process.env.ANDROID_STATIC_CSP === "1";
 const tauriConfPath = join(root, "src-tauri", "tauri.conf.json");
-if (existsSync(tauriConfPath) && scriptHashes.size > 0) {
+if (!isAndroidBuild && existsSync(tauriConfPath) && scriptHashes.size > 0) {
   const conf = JSON.parse(readFileSync(tauriConfPath, "utf8"));
   const hashList = [...scriptHashes].sort().join(" ");
   conf.app.security.csp = [
@@ -105,7 +110,7 @@ if (process.env.ANDROID_STATIC_CSP === "1" && scriptHashes.size > 0) {
   for (const file of htmlFiles) {
     const html = readFileSync(file, "utf8");
     if (html.includes('http-equiv="Content-Security-Policy"')) continue;
-    const updated = html.replace(/<head>/i, `<head>${metaTag}`);
+    const updated = html.replace(/<head(\s[^>]*)?>/i, `<head$1>${metaTag}`);
     writeFileSync(file, updated, "utf8");
   }
   console.log(`Injected static SHA-256 CSP <meta> into ${htmlFiles.length} HTML files for Android.`);

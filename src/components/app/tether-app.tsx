@@ -282,6 +282,11 @@ function NotesWorkspace({
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Note | null>(null);
   const [isDirty, setIsDirty] = useState(false);
+  const isDirtyRef = useRef(false);
+  const setDirtyState = (next: boolean) => {
+    isDirtyRef.current = next;
+    setIsDirty(next);
+  };
   const [mobilePane, setMobilePane] = useState<"list" | "editor">("list");
   const [navOpen, setNavOpen] = useState(false);
   const [accountOpen, setAccountOpen] = useState(false);
@@ -370,7 +375,7 @@ function NotesWorkspace({
   const candidateDraft = isDirty
     ? draft
     : workspace.notes !== undefined && !workspace.isLoading
-      ? (storedSelected ?? null)
+      ? (storedSelected ?? (draft?.id === selectedId ? draft : null))
       : (storedSelected ?? draft);
   // Trashed notes stay selectable so the editor can offer restore / delete forever.
   const activeDraft = candidateDraft;
@@ -616,7 +621,7 @@ function NotesWorkspace({
       if (draftRevision.current === revision && selectedIdRef.current === saved.id) {
         activeDraftRef.current = saved;
         setDraft(saved);
-        setIsDirty(false);
+        setDirtyState(false);
       }
     } catch {
       // The workspace exposes the storage error without discarding editor state.
@@ -652,14 +657,15 @@ function NotesWorkspace({
   }, [draft, isDirty, settingPinOpen]);
 
   async function flushCurrentDraft(): Promise<void> {
-    if (!activeDraft || !isDirty) return;
+    const currentDraft = activeDraftRef.current;
+    if (!currentDraft || !isDirtyRef.current) return;
     if (autosaveTimerRef.current !== null) {
       window.clearTimeout(autosaveTimerRef.current);
       autosaveTimerRef.current = null;
     }
     const revision = draftRevision.current;
     if (lastFlushedRevisionRef.current === revision) return;
-    const promise = persistDraft(activeDraft, revision);
+    const promise = persistDraft(currentDraft, revision);
     lastFlushPromiseRef.current = promise;
     await promise;
   }
@@ -670,7 +676,7 @@ function NotesWorkspace({
 
   const warnOnBeforeUnload = useEffectEvent((event: BeforeUnloadEvent) => {
     void flushCurrentDraft();
-    if (isDirty) {
+    if (isDirtyRef.current) {
       event.preventDefault();
       event.returnValue = "";
     }
@@ -684,6 +690,7 @@ function NotesWorkspace({
     window.addEventListener("beforeunload", warnOnBeforeUnload);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
+      flushOnUnload();
       window.removeEventListener("pagehide", flushOnUnload);
       window.removeEventListener("beforeunload", warnOnBeforeUnload);
       document.removeEventListener("visibilitychange", onVisibility);
@@ -721,7 +728,7 @@ function NotesWorkspace({
       activeDraftRef.current = note;
       setSelectedId(note.id);
       setDraft(note);
-      setIsDirty(false);
+      setDirtyState(false);
       setMobilePane("editor");
     } catch {
       // The workspace exposes the storage error.
@@ -729,16 +736,18 @@ function NotesWorkspace({
   }
 
   function handleSelect(note: Note) {
-    if (note.id !== selectedIdRef.current) {
-      void flushCurrentDraft();
-      draftRevision.current += 1;
+    if (note.id === selectedIdRef.current) {
+      setMobilePane("editor");
+      return;
     }
+    void flushCurrentDraft();
+    draftRevision.current += 1;
 
     selectedIdRef.current = note.id;
     activeDraftRef.current = note;
     setSelectedId(note.id);
     setDraft(note);
-    setIsDirty(false);
+    setDirtyState(false);
     setMobilePane("editor");
   }
 
@@ -748,7 +757,7 @@ function NotesWorkspace({
     const next = base ? { ...base, ...changes } : null;
     activeDraftRef.current = next;
     setDraft(next);
-    setIsDirty(true);
+    setDirtyState(true);
   }
 
   async function persistImmediate(candidate: Note) {
@@ -756,13 +765,14 @@ function NotesWorkspace({
     const revision = draftRevision.current;
     activeDraftRef.current = candidate;
     setDraft(candidate);
-    setIsDirty(true);
+    setDirtyState(true);
     await persistDraft(candidate, revision);
   }
 
   function handleTogglePin() {
-    if (activeDraft) {
-      void persistImmediate({ ...activeDraft, isPinned: !activeDraft.isPinned });
+    const current = activeDraftRef.current;
+    if (current) {
+      void persistImmediate({ ...current, isPinned: !current.isPinned });
     }
   }
 
@@ -794,7 +804,7 @@ function NotesWorkspace({
       activeDraftRef.current = saved;
       setSelectedId(saved.id);
       setDraft(saved);
-      setIsDirty(false);
+      setDirtyState(false);
       setMobilePane("editor");
     } catch {
       // The workspace surfaces storage errors.
@@ -802,12 +812,16 @@ function NotesWorkspace({
   }
 
   function handleToggleArchive() {
-    if (!activeDraft) return;
+    const current = activeDraftRef.current;
+    if (!current) return;
+    const targetId = current.id;
     const willLeaveView =
-      (scope !== "archived" && !activeDraft.isArchived) ||
-      (scope === "archived" && activeDraft.isArchived);
-    void persistImmediate({ ...activeDraft, isArchived: !activeDraft.isArchived }).then(() => {
-      if (willLeaveView) {
+      (scope !== "archived" && !current.isArchived) ||
+      (scope === "archived" && current.isArchived);
+    void persistImmediate({ ...current, isArchived: !current.isArchived }).then(() => {
+      if (willLeaveView && selectedIdRef.current === targetId) {
+        selectedIdRef.current = null;
+        activeDraftRef.current = null;
         setSelectedId(null);
         setDraft(null);
         setMobilePane("list");
@@ -836,9 +850,11 @@ function NotesWorkspace({
     try {
       draftRevision.current += 1;
       await workspace.deleteNote(activeDraft.id);
+      selectedIdRef.current = null;
+      activeDraftRef.current = null;
       setSelectedId(null);
       setDraft(null);
-      setIsDirty(false);
+      setDirtyState(false);
       setMobilePane("list");
     } catch {
       // The workspace exposes the storage error.
@@ -846,20 +862,27 @@ function NotesWorkspace({
   }
 
   useEffect(() => {
-    if (workspace.isLoading) return;
+    const isCloud = adapter !== null && userId !== null;
+    if (isCloud ? workspace.syncState.phase !== "synced" : workspace.isLoading) return;
     const key = "tether-trash-purge";
-    const last = Number(window.sessionStorage.getItem(key) ?? "0");
-    if (Date.now() - last < 60 * 60 * 1000) return;
-    window.sessionStorage.setItem(key, String(Date.now()));
+    try {
+      const last = Number(window.sessionStorage.getItem(key) ?? "0");
+      if (Date.now() - last < 60 * 60 * 1000) return;
+      window.sessionStorage.setItem(key, String(Date.now()));
+    } catch {
+      // ignore sessionStorage errors
+    }
     void workspace.purgeExpiredTrash();
-  }, [workspace.isLoading, workspace]);
+  }, [adapter, userId, workspace.isLoading, workspace.syncState.phase, workspace]);
   async function handleRestore() {
     if (!activeDraft) return;
     try {
       const restored = await workspace.restoreNote(activeDraft.id);
+      activeDraftRef.current = restored;
+      selectedIdRef.current = restored.id;
       setDraft(restored);
       setSelectedId(restored.id);
-      setIsDirty(false);
+      setDirtyState(false);
     } catch {
       // The workspace surfaces storage errors.
     }
@@ -1052,14 +1075,22 @@ async function handleDeleteForever() {
   async function handleDeleteWorkspaceById(workspaceId: string) {
     if (!client) return;
     setWorkspaceError(null);
+    await flushCurrentDraft();
     try {
       await deleteWorkspace(client, workspaceId);
       await refreshWorkspaces();
       if (selectedWorkspace === workspaceId) setSelectedWorkspace(null);
-      if (draft?.workspaceId === workspaceId) {
+      if (activeDraftRef.current?.workspaceId === workspaceId) {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        draftRevision.current += 1;
+        selectedIdRef.current = null;
+        activeDraftRef.current = null;
         setDraft(null);
         setSelectedId(null);
-        setIsDirty(false);
+        setDirtyState(false);
         setMobilePane("list");
       }
       setConfirmDeleteRow(null);
@@ -1074,16 +1105,24 @@ async function handleDeleteForever() {
     const deletedId = membersDialog.id;
     setMembersBusy(true);
     setWorkspaceError(null);
+    await flushCurrentDraft();
     try {
       await deleteWorkspace(client, deletedId);
       await refreshWorkspaces();
       setMembersDialog(null);
       setConfirmDeleteWs(false);
       if (selectedWorkspace === deletedId) setSelectedWorkspace(null);
-      if (draft?.workspaceId === deletedId) {
+      if (activeDraftRef.current?.workspaceId === deletedId) {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        draftRevision.current += 1;
+        selectedIdRef.current = null;
+        activeDraftRef.current = null;
         setDraft(null);
         setSelectedId(null);
-        setIsDirty(false);
+        setDirtyState(false);
         setMobilePane("list");
       }
       void workspace.retrySync();
@@ -1099,6 +1138,7 @@ async function handleDeleteForever() {
     const leftId = membersDialog.id;
     setMembersBusy(true);
     setWorkspaceError(null);
+    await flushCurrentDraft();
     try {
       await leaveWorkspace(client, leftId);
       const list = await listMyWorkspaces(client);
@@ -1106,10 +1146,17 @@ async function handleDeleteForever() {
       writeCachedWorkspaces(userId, list);
       setMembersDialog(null);
       if (selectedWorkspace === leftId) setSelectedWorkspace(null);
-      if (draft?.workspaceId === leftId) {
+      if (activeDraftRef.current?.workspaceId === leftId) {
+        if (autosaveTimerRef.current !== null) {
+          window.clearTimeout(autosaveTimerRef.current);
+          autosaveTimerRef.current = null;
+        }
+        draftRevision.current += 1;
+        selectedIdRef.current = null;
+        activeDraftRef.current = null;
         setDraft(null);
         setSelectedId(null);
-        setIsDirty(false);
+        setDirtyState(false);
         setMobilePane("list");
       }
       void workspace.retrySync();
@@ -1175,6 +1222,7 @@ async function handleDeleteForever() {
     if (!file) return;
     setImportError(null);
     try {
+      await flushCurrentDraft();
       const text = await file.text();
       let imported: Note[];
       try {
@@ -1186,30 +1234,42 @@ async function handleDeleteForever() {
       const existingById = new Map((workspace.notes ?? []).map((n) => [n.id, n]));
       const usedIds = new Set<string>();
       let count = 0;
+      let skippedLocked = 0;
       for (const note of imported) {
         const existing = existingById.get(note.id);
         const crossUserCollision =
           Boolean(userId && note.userId && note.userId !== userId) ||
           Boolean(userId && existing?.userId && existing.userId !== userId) ||
           Boolean(existing?.shared);
+        if (crossUserCollision && note.body.startsWith("enc:v2:")) {
+          skippedLocked += 1;
+          continue;
+        }
         const id =
           UUID_RE.test(note.id) && !crossUserCollision && !usedIds.has(note.id)
             ? note.id
             : globalThis.crypto.randomUUID();
         usedIds.add(id);
-        await workspace.importNote({
-          ...note,
-          id,
-          userId,
-          workspaceId: null,
-          shared: false,
-          sharedFor: null,
-          ownerEmail: null,
-        });
+        await workspace.importNote(
+          {
+            ...note,
+            id,
+            userId,
+            workspaceId: null,
+            shared: false,
+            sharedFor: null,
+            ownerEmail: null,
+          },
+          { deferSync: true },
+        );
         count += 1;
       }
-      void workspace.retrySync();
-      window.alert(`Imported ${count} note${count === 1 ? "" : "s"}.`);
+      void workspace.syncNow();
+      const skippedMsg =
+        skippedLocked > 0
+          ? ` (${skippedLocked} locked note${skippedLocked === 1 ? "" : "s"} skipped — unlock v2 PIN notes before importing into another account.)`
+          : "";
+      window.alert(`Imported ${count} note${count === 1 ? "" : "s"}.${skippedMsg}`);
     } catch (error) {
       setImportError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1292,8 +1352,9 @@ async function handleDeleteForever() {
     // it here to make refresh work in the desktop app too.
     if (command && event.key.toLowerCase() === "r") {
       event.preventDefault();
-      if (activeDraft && isDirty) {
-        void persistDraft(activeDraft, draftRevision.current).finally(() => {
+      const currentDraft = activeDraftRef.current;
+      if (currentDraft && isDirtyRef.current) {
+        void persistDraft(currentDraft, draftRevision.current).finally(() => {
           window.location.reload();
         });
       } else {
@@ -2026,9 +2087,10 @@ async function handleDeleteForever() {
                   <button
                     type="button"
                     onClick={() => {
-                      flushCurrentDraft();
-                      setAccountOpen(false);
-                      onSignIn();
+                      void flushCurrentDraft().finally(() => {
+                        setAccountOpen(false);
+                        onSignIn();
+                      });
                     }}
                   >
                     <UserRound aria-hidden="true" />
@@ -2302,14 +2364,6 @@ function CloudWorkspace({
       client={client}
       onSignOut={async () => {
         const currentUserId = session.user.id;
-        try {
-          const { error } = await client.auth.signOut();
-          if (error) {
-            await client.auth.signOut({ scope: "local" });
-          }
-        } catch {
-          await client.auth.signOut({ scope: "local" });
-        }
         clearAiConfig();
         clearPlainTextCache();
         clearCachedWorkspaces(currentUserId);
@@ -2321,7 +2375,8 @@ function CloudWorkspace({
         await clearBackupDirectory();
 
         // Privacy on shared machines: wipe this account's local cache when nothing
-        // is pending sync, or if the user confirms discarding offline pending edits.
+        // is pending sync, or if the user confirms discarding offline pending edits,
+        // BEFORE calling signOut() so UI doesn't unmount/re-login mid-wipe.
         const database = getNotesDatabase();
         if (database) {
           const repository = new NotesRepository(database);
@@ -2335,6 +2390,14 @@ function CloudWorkspace({
             await repository.clearUserData(currentUserId);
             await clearLocalDesktopBackups(currentUserId);
           }
+        }
+        try {
+          const { error } = await client.auth.signOut();
+          if (error) {
+            await client.auth.signOut({ scope: "local" });
+          }
+        } catch {
+          await client.auth.signOut({ scope: "local" });
         }
       }}
       onDeleteAccount={async () => {

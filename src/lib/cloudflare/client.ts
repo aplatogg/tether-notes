@@ -1,12 +1,9 @@
-import { getNotesDatabase } from "@/lib/db/database";
-
 export const DEFAULT_TETHER_API_URL =
   "https://tether-api.halfeast-mail-d868ddc3.workers.dev";
 
 const SESSION_STORAGE_KEY = "tether:cf:session";
-const IDB_OUTBOX_CLEAN_KEY = "tether:cf:idb_clean_v1";
 
-function clearLegacySupabaseArtifacts(): void {
+function clearLegacyAuthTokens(): void {
   if (typeof globalThis.localStorage === "undefined") return;
   try {
     const toRemove: string[] = [];
@@ -18,13 +15,6 @@ function clearLegacySupabaseArtifacts(): void {
     }
     for (const k of toRemove) {
       globalThis.localStorage.removeItem(k);
-    }
-    if (!globalThis.localStorage.getItem(IDB_OUTBOX_CLEAN_KEY)) {
-      globalThis.localStorage.setItem(IDB_OUTBOX_CLEAN_KEY, "1");
-      const db = getNotesDatabase();
-      if (db) {
-        void db.outbox.clear().catch(() => {});
-      }
     }
   } catch {
     // ignore storage access errors
@@ -97,11 +87,22 @@ export class CloudflareTetherClient {
   private listeners = new Set<AuthChangeCallback>();
   private storageListenerInstalled = false;
   private verifiedSessionToken: string | null = null;
+  private memorySession: CloudflareSession | null = null;
 
   constructor(baseUrl: string = readCloudflareApiUrl()) {
     this.baseUrl = baseUrl.replace(/\/+$/u, "");
-    clearLegacySupabaseArtifacts();
+    clearLegacyAuthTokens();
+    this.memorySession = readStoredSession();
     this.installStorageListener();
+  }
+
+  private getActiveSession(): CloudflareSession | null {
+    return readStoredSession() ?? this.memorySession;
+  }
+
+  private setActiveSession(session: CloudflareSession | null): void {
+    this.memorySession = session;
+    writeStoredSession(session);
   }
 
   private installStorageListener(): void {
@@ -111,6 +112,7 @@ export class CloudflareTetherClient {
       if (event.key !== SESSION_STORAGE_KEY && event.key !== null) return;
       this.verifiedSessionToken = null;
       const next = readStoredSession();
+      this.memorySession = next;
       this.emitAuth(next ? "SIGNED_IN" : "SIGNED_OUT", next);
     });
   }
@@ -126,7 +128,7 @@ export class CloudflareTetherClient {
         { method: "GET", signal: controller?.signal },
         true,
       );
-      if (readStoredSession()?.access_token === token) {
+      if (this.getActiveSession()?.access_token === token) {
         this.verifiedSessionToken = token;
       }
     } catch {
@@ -150,7 +152,7 @@ export class CloudflareTetherClient {
   }
 
   async request<T>(path: string, init: RequestInit = {}, authRequired = true): Promise<T> {
-    const session = readStoredSession();
+    const session = this.getActiveSession();
     const sentToken = session?.access_token ?? null;
     const headers = new Headers(init.headers);
     if (authRequired && sentToken && !headers.has("Authorization")) {
@@ -175,14 +177,18 @@ export class CloudflareTetherClient {
 
     if (!res.ok) {
       if (res.status === 401 && authRequired) {
-        const currentToken = readStoredSession()?.access_token ?? null;
+        const currentToken = this.getActiveSession()?.access_token ?? null;
         if (sentToken && currentToken === sentToken) {
           this.verifiedSessionToken = null;
-          writeStoredSession(null);
+          this.setActiveSession(null);
           this.emitAuth("SIGNED_OUT", null);
         }
       }
       throw new Error(payload?.error || payload?.message || `Request failed (${res.status})`);
+    }
+
+    if (res.status !== 204 && payload === null) {
+      throw new Error("Unexpected non-JSON response from server");
     }
 
     return payload as T;
@@ -193,7 +199,7 @@ export class CloudflareTetherClient {
       data: { session: CloudflareSession | null };
       error: Error | null;
     }> => {
-      const session = readStoredSession();
+      const session = this.getActiveSession();
       if (!session) {
         this.verifiedSessionToken = null;
         return { data: { session: null }, error: null };
@@ -209,7 +215,7 @@ export class CloudflareTetherClient {
       data: { user: CloudflareUser | null };
       error: Error | null;
     }> => {
-      const session = readStoredSession();
+      const session = this.getActiveSession();
       return { data: { user: session?.user ?? null }, error: null };
     },
 
@@ -247,7 +253,7 @@ export class CloudflareTetherClient {
           },
           false,
         );
-        writeStoredSession(res.session);
+        this.setActiveSession(res.session);
         this.verifiedSessionToken = res.session.access_token;
         this.emitAuth("SIGNED_IN", res.session);
         return {
@@ -281,7 +287,7 @@ export class CloudflareTetherClient {
           },
           false,
         );
-        writeStoredSession(res.session);
+        this.setActiveSession(res.session);
         this.verifiedSessionToken = res.session.access_token;
         this.emitAuth("SIGNED_IN", res.session);
         return {
@@ -299,28 +305,37 @@ export class CloudflareTetherClient {
     signOut: async (options?: { scope?: "global" | "local" | "others" }): Promise<{
       error: Error | null;
     }> => {
-      const session = readStoredSession();
+      const session = this.getActiveSession();
       const scope = options?.scope ?? "local";
+      let remoteError: Error | null = null;
       if (session?.access_token) {
+        const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+        const timer = controller
+          ? globalThis.setTimeout(() => controller.abort(), 3_000)
+          : null;
         try {
           await this.request(
             "/api/auth/signout",
             {
               method: "POST",
               body: JSON.stringify({ scope }),
+              signal: controller?.signal,
             },
             true,
           );
-        } catch {
-          // ignore network errors on remote signout
+        } catch (err) {
+          remoteError = err instanceof Error ? err : new Error("Failed to revoke remote sessions");
+        } finally {
+          if (timer !== null) globalThis.clearTimeout(timer);
         }
       }
       if (scope !== "others") {
         this.verifiedSessionToken = null;
-        writeStoredSession(null);
+        this.setActiveSession(null);
         this.emitAuth("SIGNED_OUT", null);
+        return { error: null };
       }
-      return { error: null };
+      return { error: remoteError };
     },
   };
 }

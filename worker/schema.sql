@@ -93,17 +93,14 @@ CREATE TABLE IF NOT EXISTS rate_limits (
   reset_at INTEGER NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS deleted_users (
-  id TEXT PRIMARY KEY,
-  deleted_at TEXT NOT NULL
-);
-
 CREATE INDEX IF NOT EXISTS idx_notes_user_updated ON notes(user_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_notes_workspace_updated ON notes(workspace_id, updated_at);
 CREATE INDEX IF NOT EXISTS idx_workspace_members_user ON workspace_members(user_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_user ON sessions(user_id);
 CREATE INDEX IF NOT EXISTS idx_note_attachments_note ON note_attachments(note_id);
+CREATE INDEX IF NOT EXISTS idx_note_attachments_user ON note_attachments(user_id);
 CREATE INDEX IF NOT EXISTS idx_note_grants_grantee ON note_grants(grantee_id);
 CREATE INDEX IF NOT EXISTS idx_workspace_invites_email ON workspace_invites(email);
 CREATE INDEX IF NOT EXISTS idx_note_shares_note ON note_shares(note_id);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_note_shares_active_note ON note_shares(note_id) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at);

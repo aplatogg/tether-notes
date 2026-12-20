@@ -145,7 +145,17 @@ export class NotesRepository {
       byId.set(note.id, note);
     }
 
-    return sortNotes([...byId.values()].map((note) => parseNote(fromStoredNote(note))));
+    const validNotes: Note[] = [];
+    for (const raw of byId.values()) {
+      const parsed = noteSchema.safeParse(fromStoredNote(raw));
+      if (parsed.success) {
+        validNotes.push(parsed.data);
+      } else {
+        console.warn("Skipping invalid stored note:", raw.id, parsed.error.issues);
+      }
+    }
+
+    return sortNotes(validNotes);
   }
 
   private async assertNotShared(noteId: string): Promise<void> {

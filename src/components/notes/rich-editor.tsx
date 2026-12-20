@@ -83,9 +83,15 @@ import { copyTextToClipboard } from "@/lib/notes/clipboard";
 import { SketchModal } from "@/components/notes/sketch-modal";
 import { VoiceRecorderModal, type VoiceNotePayload } from "@/components/notes/voice-recorder-modal";
 
-const MAX_INLINE_IMAGE_BYTES = 2 * 1024 * 1024;
-const MAX_INLINE_PDF_BYTES = 3 * 1024 * 1024;
+const MAX_INLINE_IMAGE_BYTES = 1_200_000;
+const MAX_INLINE_PDF_BYTES = 1_200_000;
+const MAX_INLINE_HTML_BUDGET_BYTES = 1_750_000;
 const ALLOWED_IMAGE_MIME = /^image\/(?:png|jpe?g|gif|webp)$/i;
+const inlineUtf8Encoder = new TextEncoder();
+
+function fitsInlineBudget(currentHtml: string, dataUrl: string): boolean {
+  return inlineUtf8Encoder.encode(currentHtml).byteLength + dataUrl.length <= MAX_INLINE_HTML_BUDGET_BYTES;
+}
 
 function formatFileSize(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -96,12 +102,16 @@ function formatFileSize(bytes: number): string {
 function insertPdfFileIntoEditor(editor: Editor, file: File | undefined): boolean {
   if (!file || file.type !== "application/pdf") return false;
   if (file.size > MAX_INLINE_PDF_BYTES) {
-    window.alert("Inline PDF must be under 3 MB. Use the Attachments panel for larger files.");
+    window.alert("Inline PDF must be under 1.2 MB. Use the Attachments panel for larger files.");
     return true;
   }
   const reader = new FileReader();
   reader.onload = () => {
     if (typeof reader.result === "string") {
+      if (!fitsInlineBudget(editor.getHTML(), reader.result)) {
+        window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
+        return;
+      }
       editor
         .chain()
         .focus()
@@ -255,12 +265,16 @@ function sortCompletedTasks(editor: Editor): boolean {
 function insertImageFileIntoEditor(editor: Editor, file: File | undefined): boolean {
   if (!file || !ALLOWED_IMAGE_MIME.test(file.type)) return false;
   if (file.size > MAX_INLINE_IMAGE_BYTES) {
-    window.alert("Inline image must be under 2 MB. Use the Attachments panel for larger files.");
+    window.alert("Inline image must be under 1.2 MB. Use the Attachments panel for larger files.");
     return true;
   }
   const reader = new FileReader();
   reader.onload = () => {
     if (typeof reader.result === "string") {
+      if (!fitsInlineBudget(editor.getHTML(), reader.result)) {
+        window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
+        return;
+      }
       editor.chain().focus().setImage({ src: reader.result, alt: file.name }).run();
     }
   };
@@ -271,7 +285,7 @@ function insertImageFileIntoEditor(editor: Editor, file: File | undefined): bool
 function insertImageFileIntoView(view: EditorView, file: File | undefined): boolean {
   if (!file || !ALLOWED_IMAGE_MIME.test(file.type)) return false;
   if (file.size > MAX_INLINE_IMAGE_BYTES) {
-    window.alert("Inline image must be under 2 MB. Use the Attachments panel for larger files.");
+    window.alert("Inline image must be under 1.2 MB. Use the Attachments panel for larger files.");
     return true;
   }
   const imageType = view.state.schema.nodes.image;
@@ -279,6 +293,11 @@ function insertImageFileIntoView(view: EditorView, file: File | undefined): bool
   const reader = new FileReader();
   reader.onload = () => {
     if (typeof reader.result === "string") {
+      const currentLen = view.state.doc.textContent.length;
+      if (currentLen + reader.result.length > MAX_INLINE_HTML_BUDGET_BYTES) {
+        window.alert("Note exceeds 1.8 MB inline size limit. Use the Attachments panel instead.");
+        return;
+      }
       const node = imageType.create({ src: reader.result, alt: file.name });
       view.dispatch(view.state.tr.replaceSelectionWith(node).scrollIntoView());
     }
@@ -605,6 +624,7 @@ interface NoteLinkTarget {
 interface RichEditorProps {
   value: string;
   readOnly?: boolean;
+  isDirty?: boolean;
   allNotes?: NoteLinkTarget[];
   currentNoteId?: string;
   onOpenNoteById?: (id: string) => void;
@@ -961,6 +981,7 @@ const SafeImage = Image.extend({
 export function RichEditor({
   value,
   readOnly = false,
+  isDirty = false,
   allNotes = [],
   currentNoteId,
   onOpenNoteById,
@@ -985,6 +1006,14 @@ export function RichEditor({
   const lastEmittedHtmlRef = useRef<string | null>(null);
   const pendingExternalValueRef = useRef<string | null>(null);
   const hasLocalEditWhileFocusedRef = useRef(false);
+  const isDirtyRef = useRef(isDirty);
+
+  useEffect(() => {
+    isDirtyRef.current = isDirty;
+    if (!isDirty) {
+      hasLocalEditWhileFocusedRef.current = false;
+    }
+  }, [isDirty]);
 
   useEffect(() => {
     onOpenNoteByIdRef.current = onOpenNoteById;
@@ -1119,11 +1148,10 @@ export function RichEditor({
       updateBubblePosition(instance);
     },
     onBlur: ({ editor: instance }) => {
-      const hadLocalEdit = hasLocalEditWhileFocusedRef.current;
       hasLocalEditWhileFocusedRef.current = false;
       const pendingExternal = pendingExternalValueRef.current;
       pendingExternalValueRef.current = null;
-      if (!hadLocalEdit && pendingExternal && pendingExternal !== instance.getHTML()) {
+      if (!isDirtyRef.current && pendingExternal && pendingExternal !== instance.getHTML()) {
         instance.commands.setContent(pendingExternal, { emitUpdate: false });
         lastEmittedHtmlRef.current = instance.getHTML();
       }
@@ -1336,12 +1364,29 @@ export function RichEditor({
       pendingExternalValueRef.current = null;
       return;
     }
-    if (editor.isFocused && hasLocalEditWhileFocusedRef.current) {
+    if (
+      editor.isFocused &&
+      (isDirtyRef.current || hasLocalEditWhileFocusedRef.current || !editor.state.selection.empty)
+    ) {
       pendingExternalValueRef.current = incoming;
       return;
     }
     pendingExternalValueRef.current = null;
+    const prevFrom = editor.state.selection.from;
+    const prevScroll = scrollWrapRef.current?.scrollTop ?? 0;
+    const wasFocused = editor.isFocused;
     editor.commands.setContent(incoming, { emitUpdate: false });
+    if (wasFocused) {
+      const clamped = Math.max(0, Math.min(prevFrom, editor.state.doc.content.size));
+      try {
+        editor.commands.setTextSelection(clamped);
+      } catch {
+        // ignore invalid selection position
+      }
+      if (scrollWrapRef.current) {
+        scrollWrapRef.current.scrollTop = prevScroll;
+      }
+    }
     lastEmittedHtmlRef.current = editor.getHTML();
   }, [editor, value]);
 

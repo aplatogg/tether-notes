@@ -38,8 +38,12 @@ android {
         release {
             debuggable false
             minifyEnabled true
+            def hasReleaseKeystore = System.getenv("ANDROID_KEYSTORE_PATH") && file(System.getenv("ANDROID_KEYSTORE_PATH")).exists()
+            if (!hasReleaseKeystore && System.getenv("CI") == "true") {
+                throw new GradleException("Release keystore is required in CI builds.")
+            }
             signingConfig(
-                (System.getenv("ANDROID_KEYSTORE_PATH") && file(System.getenv("ANDROID_KEYSTORE_PATH")).exists())
+                hasReleaseKeystore
                     ? signingConfigs.releaseKey
                     : signingConfigs.debug
             )

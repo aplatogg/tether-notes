@@ -6,13 +6,20 @@ import type { SyncAdapter } from "@/lib/sync/engine";
 const timestampSchema = z.iso.datetime({ offset: true });
 
 export const MAX_NOTE_BODY_CHARS = 1_800_000;
+const utf8Encoder = new TextEncoder();
 
 const remoteNoteSchema = z
   .object({
     id: z.uuid(),
     user_id: z.uuid(),
     title: z.string().max(500),
-    body: z.string().max(MAX_NOTE_BODY_CHARS),
+    body: z
+      .string()
+      .max(MAX_NOTE_BODY_CHARS)
+      .refine(
+        (value) => value.length <= 600_000 || utf8Encoder.encode(value).byteLength <= MAX_NOTE_BODY_CHARS,
+        "Note body exceeds 1.8 MB sync limit",
+      ),
     tags: z.array(z.string().max(50)).max(20),
     is_pinned: z.boolean(),
     is_archived: z.boolean(),
@@ -170,7 +177,7 @@ export function combinePulledNotes(
   );
   const granted = (grantedRows as readonly unknown[])
     .filter((row) => !ownIds.has((row as { id: string }).id))
-    .map((row) => applyShareMeta(grantedRowToNote(row, currentUserId), meta));
+    .map((row) => applyShareMeta(grantedRowToNote(sanitizePulledRow(row), currentUserId), meta));
 
   return [...own, ...granted];
 }
@@ -194,21 +201,26 @@ interface CloudflareDigestResponse {
 export function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapter {
   const knownUpdatedAt = new Map<string, string>();
   let knownUserId: string | null = null;
+  let hasPulledForUserId: string | null = null;
 
   const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
     const res = await client.request<CloudflarePullResponse>("/api/notes", {
       method: "GET",
     });
+    if (!res || !Array.isArray(res.ownRows) || !Array.isArray(res.grantedRows)) {
+      throw new Error("Malformed notes pull response");
+    }
     const meta: ShareMeta = {
       ownerEmailByNote: new Map(
         (res.shareMeta?.owners ?? []).map((row) => [row.note_id, row.owner_email]),
       ),
       groupByNote: new Map(
-        (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name]),
+        (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name.slice(0, 60)]),
       ),
     };
-    const notes = combinePulledNotes(res.ownRows ?? [], res.grantedRows ?? [], userId, meta);
+    const notes = combinePulledNotes(res.ownRows, res.grantedRows, userId, meta);
     knownUserId = userId;
+    hasPulledForUserId = userId;
     knownUpdatedAt.clear();
     for (const n of notes) {
       knownUpdatedAt.set(n.id, n.updatedAt);
@@ -231,8 +243,11 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
           body: JSON.stringify(noteToRemoteRow(note)),
         },
       );
-      if (res?.note && note.userId) {
-        const saved = remoteRowToNote(res.note, note.userId);
+      if (!res?.note) {
+        throw new Error("Server did not return saved note");
+      }
+      if (note.userId) {
+        const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
         knownUpdatedAt.set(saved.id, saved.updatedAt);
         return saved;
       }
@@ -247,14 +262,15 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         },
       );
       if (res?.note && note.userId) {
-        const saved = remoteRowToNote(res.note, note.userId);
+        const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
         knownUpdatedAt.set(saved.id, saved.updatedAt);
         return saved;
       }
     },
 
-    async purge(noteId) {
-      await client.request(`/api/notes/${encodeURIComponent(noteId)}`, {
+    async purge(noteId, options) {
+      const qs = options?.onlyTrashed ? "?onlyTrashed=1" : "";
+      await client.request(`/api/notes/${encodeURIComponent(noteId)}${qs}`, {
         method: "DELETE",
       });
       knownUpdatedAt.delete(noteId);
@@ -268,24 +284,20 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
 
       if (knownUserId !== userId) {
         knownUserId = userId;
+        hasPulledForUserId = null;
         knownUpdatedAt.clear();
       }
 
-      if (knownUpdatedAt.size === 0) {
-        try {
-          const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
-            method: "GET",
-          });
-          if (!stopped) {
-            for (const item of initial.notes ?? []) {
-              knownUpdatedAt.set(item.id, item.updated_at);
-            }
-            lastWsSignature =
-              initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
-          }
-        } catch {
-          // Proceed; first poll will seed or diff state.
+      try {
+        const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+          method: "GET",
+        });
+        if (!stopped) {
+          lastWsSignature =
+            initial.wsHash ?? `${initial.wsCount ?? 0}:${initial.inviteCount ?? 0}`;
         }
+      } catch {
+        // Proceed; first poll will seed or diff state.
       }
 
       const poll = async () => {
@@ -293,6 +305,15 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         inFlight = true;
         try {
+          if (hasPulledForUserId !== userId) {
+            const notes = await pullCloudflareNotes(userId);
+            if (stopped) return;
+            for (const n of notes) {
+              await onRemoteNote(n);
+            }
+            consecutiveErrors = 0;
+          }
+
           const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
             method: "GET",
           });
@@ -352,6 +373,9 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
       return async () => {
         stopped = true;
         globalThis.clearInterval(intervalId);
+        knownUpdatedAt.clear();
+        knownUserId = null;
+        hasPulledForUserId = null;
       };
     },
   };

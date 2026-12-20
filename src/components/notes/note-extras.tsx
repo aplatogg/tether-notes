@@ -400,7 +400,7 @@ export function AttachmentsPanel({
   useEffect(() => {
     if (!client || attachments.length === 0) return;
     let active = true;
-    void (async () => {
+    const refreshUrls = async () => {
       const next: Record<string, string> = {};
       await Promise.all(
         attachments.map(async (row) => {
@@ -418,9 +418,14 @@ export function AttachmentsPanel({
         }),
       );
       if (active) setUrls(next);
-    })();
+    };
+    void refreshUrls();
+    const refreshTimer = window.setInterval(() => {
+      void refreshUrls();
+    }, 50 * 60 * 1000);
     return () => {
       active = false;
+      window.clearInterval(refreshTimer);
     };
   }, [client, attachments]);
 

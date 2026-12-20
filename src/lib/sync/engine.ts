@@ -25,7 +25,7 @@ export interface SyncAdapter {
   upsert(note: Note): Promise<Note | void>;
   softDelete(note: Note): Promise<Note | void>;
   /** Permanent removal, used by the 30-day trash. */
-  purge?(noteId: string): Promise<void>;
+  purge?(noteId: string, options?: { onlyTrashed?: boolean }): Promise<void>;
   subscribe?: (
     userId: string,
     onRemoteNote: (note: Note) => void | Promise<void>,
@@ -83,6 +83,8 @@ private readonly now: () => string;
   private pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private lastPullAt = 0;
+  private evictSeq = 0;
+  private evictedAtSeq = new Map<string, number>();
 
   constructor(
     private readonly repository: NotesRepository,
@@ -131,6 +133,8 @@ this.isOnline =
 
   /** Immediately evicts a permanently deleted note from cached pull state. */
   evictLocal(noteId: string): void {
+    this.evictSeq += 1;
+    this.evictedAtSeq.set(noteId, this.evictSeq);
     if (this.lastPull) {
       this.lastPull = this.lastPull.filter((item) => item.id !== noteId);
     }
@@ -368,12 +372,21 @@ async stop(): Promise<void> {
           if (isCancelled()) return;
           pulled = true;
         }
-        await this.pushOutbox();
+        await this.pushOutbox(token);
         if (isCancelled()) return;
         if (this.active && !this.stopping && !this.releaseSubscription && this.adapter?.subscribe) {
           void this.ensureSubscription();
         }
         const remaining = (await this.repository.listOutbox(this.userId)).length;
+        if (isCancelled()) return;
+        if (this.resyncNeeded) {
+          this.setState({
+            phase: "syncing",
+            pending: remaining,
+            attempt,
+          });
+          return;
+        }
         this.setState({
           phase: "synced",
           pending: remaining,
@@ -382,7 +395,9 @@ async stop(): Promise<void> {
         });
         return;
       } catch (error) {
+        if (isCancelled()) return;
         const remaining = (await this.repository.listOutbox(this.userId)).length;
+        if (isCancelled()) return;
         const message = errorMessage(error);
 
         if (attempt === this.maxAttempts) {
@@ -412,11 +427,16 @@ async stop(): Promise<void> {
       return;
     }
 
+    const pullStartSeq = this.evictSeq;
     const remoteNotes = await this.adapter.pull(this.userId);
     if (this.stopped || this.stopping || token !== this.runToken) {
       return;
     }
-    const taggedNotes = remoteNotes.map((note) =>
+    const nonEvicted = remoteNotes.filter((note) => {
+      const evictedSeq = this.evictedAtSeq.get(note.id);
+      return evictedSeq === undefined || evictedSeq <= pullStartSeq;
+    });
+    const taggedNotes = nonEvicted.map((note) =>
       note.workspaceId && note.userId !== this.userId
         ? { ...note, sharedFor: this.userId }
         : note,
@@ -425,20 +445,23 @@ async stop(): Promise<void> {
     this.lastPullAt = this.nowMs();
 
     for (const tagged of taggedNotes) {
+      if (this.stopped || this.stopping || token !== this.runToken) return;
       // Own notes, grant-shared notes (read-only), and workspace notes (collaborative).
       if (tagged.userId === this.userId || tagged.shared || tagged.workspaceId) {
         await this.repository.mergeRemote(tagged);
       }
     }
 
-    const remoteIds = new Set(remoteNotes.map((note) => note.id));
+    if (this.stopped || this.stopping || token !== this.runToken) return;
+    const remoteIds = new Set(nonEvicted.map((note) => note.id));
     await this.repository.claimLegacyWorkspaceOutbox(this.userId, remoteIds);
 
+    if (this.stopped || this.stopping || token !== this.runToken) return;
     // Rows that vanished remotely (hard purge) and aren't pending locally.
     await this.repository.pruneRemoteMissing(this.userId, remoteIds);
   }
 
-  private async pushOutbox(): Promise<void> {
+  private async pushOutbox(token = this.runToken): Promise<void> {
     if (!this.adapter) {
       return;
     }
@@ -447,15 +470,20 @@ async stop(): Promise<void> {
     let firstError: unknown;
 
     for (const mutation of mutations) {
+      if (this.stopped || this.stopping || token !== this.runToken) return;
       try {
         const serverNote =
           mutation.kind === "delete"
             ? await this.adapter.softDelete(mutation.payload)
             : await this.adapter.upsert(mutation.payload);
 
-        await this.repository.removeMutation(mutation.noteId, mutation.operationId);
+        const removed = await this.repository.removeMutation(
+          mutation.noteId,
+          mutation.operationId,
+        );
 
         if (
+          removed &&
           serverNote &&
           compareIsoTimestamps(serverNote.updatedAt, mutation.payload.updatedAt) !== 0
         ) {
@@ -463,11 +491,9 @@ async stop(): Promise<void> {
             serverNote.workspaceId && serverNote.userId !== this.userId
               ? { ...serverNote, sharedFor: this.userId }
               : serverNote;
-          const mergeResult = await this.repository.mergeRemote(taggedServerNote);
-          if (mergeResult === "applied") {
-            for (const listener of this.remoteListeners) {
-              listener({ type: "note", note: taggedServerNote });
-            }
+          await this.repository.applyRemoteUpsert(taggedServerNote);
+          for (const listener of this.remoteListeners) {
+            listener({ type: "note", note: taggedServerNote });
           }
         }
 
@@ -481,6 +507,7 @@ async stop(): Promise<void> {
           }
         }
       } catch (error) {
+        if (this.stopped || this.stopping || token !== this.runToken) return;
         const detail = errorMessage(error);
         const isWorkspaceOrRlsRejection =
           /row-level security|must be a workspace member|not a member of target workspace|you cannot edit this note|you cannot delete this note|cannot reassign note author|cannot create note for another user|only the note owner can lock or move|foreign key constraint|note owner must be|note ownership is immutable/i.test(
@@ -497,17 +524,19 @@ async stop(): Promise<void> {
                   : await this.adapter.upsert(rescuedPayload);
               await this.repository.removeMutation(mutation.noteId, mutation.operationId);
               if (serverNote) {
-                await this.repository.mergeRemote(serverNote);
-                if (this.lastPull) {
-                  const idx = this.lastPull.findIndex((item) => item.id === serverNote.id);
-                  if (idx >= 0) {
-                    this.lastPull[idx] = serverNote;
-                  } else {
-                    this.lastPull.push(serverNote);
+                const mergeResult = await this.repository.mergeRemote(serverNote);
+                if (mergeResult === "applied") {
+                  if (this.lastPull) {
+                    const idx = this.lastPull.findIndex((item) => item.id === serverNote.id);
+                    if (idx >= 0) {
+                      this.lastPull[idx] = serverNote;
+                    } else {
+                      this.lastPull.push(serverNote);
+                    }
                   }
-                }
-                for (const listener of this.remoteListeners) {
-                  listener({ type: "note", note: serverNote });
+                  for (const listener of this.remoteListeners) {
+                    listener({ type: "note", note: serverNote });
+                  }
                 }
               }
               continue;

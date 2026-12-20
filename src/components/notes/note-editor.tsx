@@ -443,6 +443,10 @@ export function NoteEditor({
         const secret = await createLockSecret(enteredPin);
         const aesKey = await deriveLockedBodyKey(enteredPin, secret);
         const encrypted = await encryptBodyWithKey(targetDisplayBody, aesKey, targetNoteId);
+        if (new TextEncoder().encode(encrypted).byteLength > 1_800_000) {
+          setPinError("This note is too large to encrypt (1.8 MB limit). Move large files to Attachments first.");
+          return;
+        }
         if (activeNoteIdRef.current !== targetNoteId) return;
         unlockedKeysRef.current[targetNoteId] = { lockHash: secret, key: aesKey };
         lastEncryptedBodyRef.current[targetNoteId] = encrypted;
@@ -902,6 +906,11 @@ export function NoteEditor({
                   defaultValue={note.title}
                   readOnly={note.deletedAt !== null || readOnly}
                   onChange={(event) => onChange({ title: event.target.value })}
+                  onBlur={() => {
+                    if (!isDirty && titleInputRef.current && titleInputRef.current.value !== note.title) {
+                      titleInputRef.current.value = note.title;
+                    }
+                  }}
                   placeholder="Untitled note"
                   autoComplete="off"
                   maxLength={500}
@@ -949,6 +958,7 @@ export function NoteEditor({
                 <RichEditor
                   key={note.id}
                   readOnly={note.deletedAt !== null || readOnly}
+                  isDirty={isDirty}
                   value={displayBody}
                   allNotes={allNotes}
                   currentNoteId={note.id}

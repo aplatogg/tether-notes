@@ -92,20 +92,23 @@ export function useNotesWorkspace(
   const [serverNotes, setServerNotes] = useState<Note[] | null>(null);
 
   const applyPulled = useEffectEvent((pulled: Note[], phase?: string) => {
-    setServerNotes(() => {
+    setServerNotes((current) => {
       const merged = new Map(pulled.map((note) => [note.id, note]));
       // The engine pulls before it pushes, so its snapshot can predate a local
-      // write made moments ago. Keep an unconfirmed local row only if it is
-      // strictly newer than the server copy (or if the sync phase itself is "error").
-      for (const local of localNotes ?? []) {
-        if (local.syncStatus === "synced") continue;
-        const remote = merged.get(local.id);
+      // write made moments ago. Keep an unconfirmed local or optimistic row only
+      // if it is strictly newer than the server copy (or if the sync phase itself is "error").
+      for (const candidate of [...(current ?? []), ...(localNotes ?? [])]) {
+        if (candidate.syncStatus === "synced") continue;
+        const remote = merged.get(candidate.id);
         if (
-          (phase === "error" && local.syncStatus === "error") ||
+          (phase === "error" && candidate.syncStatus === "error") ||
           !remote ||
-          compareIsoTimestamps(local.updatedAt, remote.updatedAt) > 0
+          compareIsoTimestamps(candidate.updatedAt, remote.updatedAt) > 0
         ) {
-          merged.set(local.id, local);
+          const prev = merged.get(candidate.id);
+          if (!prev || compareIsoTimestamps(candidate.updatedAt, prev.updatedAt) >= 0) {
+            merged.set(candidate.id, candidate);
+          }
         }
       }
       return [...merged.values()].sort(
@@ -255,12 +258,14 @@ export function useNotesWorkspace(
     return saved;
   }
 
-  async function importNote(note: Note): Promise<Note> {
+  async function importNote(note: Note, options?: { deferSync?: boolean }): Promise<Note> {
     const saved = await withRepository((activeRepository) =>
       activeRepository.localImport(note, userId),
     );
     applyLocalPatch(saved);
-    void engineRef.current?.sync();
+    if (!options?.deferSync) {
+      void engineRef.current?.sync();
+    }
     return saved;
   }
 
@@ -342,7 +347,7 @@ async function saveNote(note: Note): Promise<Note> {
 
     for (const note of expired) {
       try {
-        if (adapter?.purge) await adapter.purge(note.id);
+        if (adapter?.purge) await adapter.purge(note.id, { onlyTrashed: true });
         await repository.hardDelete(note.id);
         engineRef.current?.evictLocal(note.id);
         applyLocalRemove(note.id);

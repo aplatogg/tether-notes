@@ -19,8 +19,51 @@ if (-not $token) {
 }
 
 $h = @{ Authorization = "Bearer $token" }
-$wsRes = Invoke-RestMethod -Method GET -Uri "$base/api/workspaces" -Headers $h
-$notesRes = Invoke-RestMethod -Method GET -Uri "$base/api/notes" -Headers $h
+try {
+  $wsRes = Invoke-RestMethod -Method GET -Uri "$base/api/workspaces" -Headers $h
+  $notesRes = Invoke-RestMethod -Method GET -Uri "$base/api/notes" -Headers $h
+} finally {
+  try {
+    Invoke-RestMethod -Method POST -Uri "$base/api/auth/signout" `
+      -Headers $h `
+      -ContentType "application/json" `
+      -Body '{"scope":"local"}' | Out-Null
+  } catch {
+    # best-effort session cleanup
+  }
+}
+
+$mappedWorkspaces = @(
+  @($wsRes.workspaces) | ForEach-Object {
+    [ordered]@{
+      id   = $_.workspace_id
+      name = $_.name
+      role = $_.role
+    }
+  }
+)
+
+$mappedNotes = @(
+  @($notesRes.ownRows) | ForEach-Object {
+    [ordered]@{
+      id          = $_.id
+      userId      = $_.user_id
+      title       = if ($null -ne $_.title) { [string]$_.title } else { "" }
+      body        = if ($null -ne $_.body) { [string]$_.body } else { "" }
+      tags        = @($_.tags)
+      isPinned    = [bool]$_.is_pinned
+      isArchived  = [bool]$_.is_archived
+      lockHash    = $_.lock_hash
+      reminderAt  = $_.reminder_at
+      folder      = if ($null -ne $_.folder) { [string]$_.folder } else { "" }
+      workspaceId = $_.workspace_id
+      deletedAt   = $_.deleted_at
+      createdAt   = $_.created_at
+      updatedAt   = $_.updated_at
+      syncStatus  = "synced"
+    }
+  }
+)
 
 $backupDir = Join-Path $env:LOCALAPPDATA "com.tethernotes.app\backups"
 if (-not (Test-Path $backupDir)) {
@@ -28,19 +71,32 @@ if (-not (Test-Path $backupDir)) {
 }
 
 $dateStamp = (Get-Date).ToString("yyyy-MM-dd")
-$payload = @{
-  app        = "Tether Notes"
+$payload = ([ordered]@{
+  app        = "tether-notes"
+  version    = 1
   backend    = "cloudflare-d1"
   exportedAt = (Get-Date).ToUniversalTime().ToString("o")
-  workspaces = @($wsRes.workspaces)
-  notes      = @($notesRes.ownRows)
-} | ConvertTo-Json -Depth 12
+  workspaces = $mappedWorkspaces
+  notes      = $mappedNotes
+} | ConvertTo-Json -Depth 12)
 
-$livePath = Join-Path $backupDir "tether-notes-live.json"
-$dailyPath = Join-Path $backupDir "tether-notes-$dateStamp.json"
-Set-Content -Path $livePath -Value $payload -Encoding UTF8
-Set-Content -Path $dailyPath -Value $payload -Encoding UTF8
+$utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+function Write-AtomicUtf8([string]$target, [string]$content) {
+  $tmp = "$target.$([System.Diagnostics.Process]::GetCurrentProcess().Id).tmp"
+  [System.IO.File]::WriteAllText($tmp, $content, $utf8NoBom)
+  Move-Item -Path $tmp -Destination $target -Force
+}
 
-Write-Output "Backed up $(@($notesRes.ownRows).Count) notes & $(@($wsRes.workspaces).Count) workspaces ->"
+$livePath = Join-Path $backupDir "tether-notes-cloud-live.json"
+$dailyPath = Join-Path $backupDir "tether-notes-cloud-$dateStamp.json"
+Write-AtomicUtf8 $livePath $payload
+Write-AtomicUtf8 $dailyPath $payload
+
+Get-ChildItem -Path $backupDir -Filter "tether-notes-cloud-????-??-??.json" -File |
+  Sort-Object Name -Descending |
+  Select-Object -Skip 14 |
+  Remove-Item -Force -ErrorAction SilentlyContinue
+
+Write-Output "Backed up $($mappedNotes.Count) notes & $($mappedWorkspaces.Count) workspaces ->"
 Write-Output "  Live:  $livePath"
 Write-Output "  Daily: $dailyPath"

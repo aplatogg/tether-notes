@@ -10,12 +10,43 @@ describe("CloudflareTetherClient", () => {
   });
 
   it("identifies CloudflareTetherClient via isCloudflareClient and clears legacy sb-* tokens", () => {
-    localStorage.setItem("sb-xfvhggkrpjsltmxnlagt-auth-token", '{"access_token":"old"}');
+    localStorage.setItem("sb-legacy-test-auth-token", '{"access_token":"old"}');
     const cf = new CloudflareTetherClient("https://example.workers.dev");
     expect(isCloudflareClient(cf)).toBe(true);
     expect(isCloudflareClient({})).toBe(false);
     expect(isCloudflareClient(null)).toBe(false);
-    expect(localStorage.getItem("sb-xfvhggkrpjsltmxnlagt-auth-token")).toBeNull();
+    expect(localStorage.getItem("sb-legacy-test-auth-token")).toBeNull();
+  });
+
+  it("throws on non-JSON HTTP 200 responses and returns error on signOut scope others failure", async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => {
+          throw new SyntaxError("Unexpected token <");
+        },
+      })
+      .mockRejectedValueOnce(new Error("network down"));
+    vi.stubGlobal("fetch", fetchMock);
+
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-1234567890abcdef1234567890abcdef",
+        user: { id: "d3771376-b6af-4630-8159-b8165d82056d", email: "plato@example.com" },
+      }),
+    );
+
+    const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
+    await expect(client.request("/api/notes", { method: "GET" })).rejects.toThrow(
+      "Unexpected non-JSON response from server",
+    );
+
+    const signOutRes = await client.auth.signOut({ scope: "others" });
+    expect(signOutRes.error).toBeInstanceOf(Error);
+    expect(signOutRes.error?.message).toBe("network down");
   });
 
   it("persists session on signInWithPassword and sends Bearer token on pull", async () => {
@@ -115,6 +146,32 @@ describe("CloudflareTetherClient", () => {
         ok: true,
         status: 200,
         json: async () => ({
+          ownRows: [
+            {
+              id: "11111111-1111-4111-8111-111111111111",
+              user_id: "d3771376-b6af-4630-8159-b8165d82056d",
+              title: "Note",
+              body: "<p>hi</p>",
+              tags: [],
+              is_pinned: false,
+              is_archived: false,
+              lock_hash: null,
+              reminder_at: null,
+              folder: "",
+              workspace_id: null,
+              deleted_at: null,
+              created_at: "2026-12-20T00:00:00.000Z",
+              updated_at: "2026-12-20T00:00:00.000Z",
+            },
+          ],
+          grantedRows: [],
+          shareMeta: { owners: [], groups: [] },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
           notes: [{ id: "11111111-1111-4111-8111-111111111111", updated_at: "2026-12-20T00:00:00.000Z" }],
           wsCount: 2,
           inviteCount: 0,
@@ -138,6 +195,7 @@ describe("CloudflareTetherClient", () => {
 
     const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
     const adapter = createCloudflareSyncAdapter(client);
+    await adapter.pull("d3771376-b6af-4630-8159-b8165d82056d");
     const onRemoteNote = vi.fn();
     const onWorkspaceChange = vi.fn();
     const stop = await adapter.subscribe?.(
@@ -153,7 +211,7 @@ describe("CloudflareTetherClient", () => {
     window.removeEventListener("tether:workspaces-changed", wsEventSpy);
     vi.useRealTimers();
 
-    const calledUrls = fetchMock.mock.calls.map((c) => String(c[0]));
+    const calledUrls = fetchMock.mock.calls.slice(1).map((c) => String(c[0]));
     expect(calledUrls.every((u) => u.endsWith("/api/notes/digest"))).toBe(true);
     expect(onRemoteNote).not.toHaveBeenCalled();
     expect(onWorkspaceChange).toHaveBeenCalledTimes(1);
@@ -186,15 +244,28 @@ describe("CloudflareTetherClient", () => {
       created_at: "2026-12-20T00:00:00.000Z",
       updated_at: "2026-12-20T00:00:00.000Z",
     };
-    const n2 = {
+    const n2Old = {
       ...n1,
       id: "22222222-2222-4222-8222-222222222222",
       title: "Changed",
+      updated_at: "2026-12-20T00:00:00.000Z",
+    };
+    const n2 = {
+      ...n2Old,
       updated_at: "2026-12-20T00:05:00.000Z",
     };
 
     const fetchMock = vi
       .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ownRows: [n1, n2Old],
+          grantedRows: [],
+          shareMeta: { owners: [], groups: [] },
+        }),
+      })
       .mockResolvedValueOnce({
         ok: true,
         status: 200,
@@ -235,6 +306,7 @@ describe("CloudflareTetherClient", () => {
 
     const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
     const adapter = createCloudflareSyncAdapter(client);
+    await adapter.pull("d3771376-b6af-4630-8159-b8165d82056d");
     const onRemoteNote = vi.fn();
     const stop = await adapter.subscribe?.(
       "d3771376-b6af-4630-8159-b8165d82056d",
@@ -250,7 +322,7 @@ describe("CloudflareTetherClient", () => {
     expect(onRemoteNote.mock.calls[0]?.[0]?.id).toBe(n2.id);
 
     await client.auth.signOut();
-    const signOutCall = fetchMock.mock.calls[3];
+    const signOutCall = fetchMock.mock.calls.at(-1);
     expect(String(signOutCall?.[0])).toContain("/api/auth/signout");
     expect(JSON.parse(String((signOutCall?.[1] as RequestInit).body))).toEqual({ scope: "local" });
   });

@@ -1,6 +1,6 @@
 use std::fs;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tauri::{Manager, Theme, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{Manager, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
 
 const MAIN_LABEL: &str = "main";
@@ -25,16 +25,7 @@ fn write_atomic_file(target: &std::path::Path, bytes: &[u8]) -> Result<(), Strin
     finalize.map_err(|err| format!("failed to finalize backup file: {err}"))
 }
 
-fn is_allowed_daily_backup_name(name: &str, suffix: &str) -> bool {
-    let expected_tail = format!("{suffix}.json");
-    let expected_len = "tether-notes-".len() + 10 + expected_tail.len();
-    if name.len() != expected_len
-        || !name.starts_with("tether-notes-")
-        || !name.ends_with(&expected_tail)
-    {
-        return false;
-    }
-    let date_part = &name["tether-notes-".len()..name.len() - expected_tail.len()];
+fn is_valid_yyyy_mm_dd(date_part: &str) -> bool {
     if date_part.len() != 10 {
         return false;
     }
@@ -45,6 +36,19 @@ fn is_allowed_daily_backup_name(name: &str, suffix: &str) -> bool {
             .iter()
             .enumerate()
             .all(|(i, b)| i == 4 || i == 7 || b.is_ascii_digit())
+}
+
+fn is_allowed_daily_backup_name(name: &str, suffix: &str) -> bool {
+    let expected_tail = format!("{suffix}.json");
+    let expected_len = "tether-notes-".len() + 10 + expected_tail.len();
+    if name.len() != expected_len
+        || !name.starts_with("tether-notes-")
+        || !name.ends_with(&expected_tail)
+    {
+        return false;
+    }
+    let date_part = &name["tether-notes-".len()..name.len() - expected_tail.len()];
+    is_valid_yyyy_mm_dd(date_part)
 }
 
 fn prune_daily_backups(backup_dir: &std::path::Path, suffix: &str, keep: usize) {
@@ -106,13 +110,9 @@ fn save_local_backup(
     write_atomic_file(&live_path, payload.as_bytes())?;
 
     if let Some(raw_date) = date_stamp {
-        let safe_date: String = raw_date
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '-')
-            .take(10)
-            .collect();
-        if safe_date.len() == 10 {
-            let daily_path = backup_dir.join(format!("tether-notes-{safe_date}{suffix}.json"));
+        let trimmed = raw_date.trim();
+        if is_valid_yyyy_mm_dd(trimmed) {
+            let daily_path = backup_dir.join(format!("tether-notes-{trimmed}{suffix}.json"));
             write_atomic_file(&daily_path, payload.as_bytes())?;
             prune_daily_backups(&backup_dir, &suffix, 14);
         }
@@ -302,7 +302,13 @@ mod win_clipboard {
 
         let result = (|| {
             let cf_html = register_format("HTML Format");
-            let existing_pm_html = if html.is_some() && cf_html != 0 {
+            let normalized = to_crlf(text);
+            let utf16: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
+            let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
+            let same_existing_text = read_global_bytes(CF_UNICODETEXT)
+                .map(|cur| cur == utf16_bytes)
+                .unwrap_or(false);
+            let existing_pm_html = if html.is_some() && cf_html != 0 && same_existing_text {
                 read_global_bytes(cf_html).filter(|bytes| {
                     String::from_utf8_lossy(bytes).contains("data-pm-slice")
                 })
@@ -314,9 +320,6 @@ mod win_clipboard {
                 return Err("EmptyClipboard failed".into());
             }
 
-            let normalized = to_crlf(text);
-            let utf16: Vec<u16> = normalized.encode_utf16().chain(std::iter::once(0)).collect();
-            let utf16_bytes: Vec<u8> = utf16.iter().flat_map(|u| u.to_le_bytes()).collect();
             set_global_bytes(CF_UNICODETEXT, &utf16_bytes)?;
 
             if let Some(pm_bytes) = existing_pm_html {
@@ -368,7 +371,10 @@ fn copy_to_clipboard(
 
     #[cfg(target_os = "windows")]
     {
-        let hwnd = window.hwnd().map(|h| h.0 as isize).unwrap_or(0);
+        let hwnd = window
+            .hwnd()
+            .map(|h| h.0 as isize)
+            .map_err(|err| format!("clipboard window handle unavailable: {err}"))?;
         win_clipboard::write(hwnd, &text, safe_html)
     }
 
@@ -551,7 +557,6 @@ fn show_or_create_main_window(app: &tauri::AppHandle) {
         .resizable(true)
         .center()
         .decorations(true)
-        .theme(Some(Theme::Light))
         .on_navigation(|url| handle_webview_navigation(url))
         .build()
     {
@@ -611,7 +616,7 @@ pub fn run() {
             show_or_create_main_window(app.handle());
 
             // The quick-capture ("mini") window is created lazily on first Ctrl+Alt+N
-            // so startup does not spin up a hidden second SyncEngine + WebSocket.
+            // so startup does not spin up a hidden second SyncEngine + background poller.
             let shortcut = Shortcut::new(
                 Some(Modifiers::CONTROL | Modifiers::ALT),
                 Code::KeyN,
