@@ -73,4 +73,13 @@ describe("highlight helpers", () => {
     expect(bodyHasHighlight("plain ==marked== text")).toBe(true);
     expect(bodyHasHighlight("plain text")).toBe(false);
   });
+
+  it("handles 100k unclosed <mark> tags in linear time without ReDoS", () => {
+    const payload = `<p>x</p>${"<mark>".repeat(100_000)}`;
+    const start = performance.now();
+    const result = extractHighlights(payload);
+    const elapsed = performance.now() - start;
+    expect(result).toEqual([]);
+    expect(elapsed).toBeLessThan(250);
+  });
 });

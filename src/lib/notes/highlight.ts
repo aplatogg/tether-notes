@@ -91,7 +91,6 @@ export function bodyHasHighlight(body: string): boolean {
   return /<mark\b/i.test(body) || /==[^=\n]+==/.test(body);
 }
 
-const MARK_PATTERN = /<mark\b([^>]*)>([\s\S]*?)<\/mark>/gi;
 const COLOR_ATTR = /data-color="([^"]*)"/i;
 
 function textFromMarkup(inner: string): string {
@@ -114,16 +113,32 @@ function textFromMarkup(inner: string): string {
  */
 export function extractHighlights(html: string): NoteHighlight[] {
   const highlights: NoteHighlight[] = [];
+  const lower = html.toLowerCase();
   let lastEnd = -1;
   let lastTrailingSpace = false;
+  let cursor = 0;
 
-  for (const match of html.matchAll(MARK_PATTERN)) {
-    const color = normalizeHighlightColor(COLOR_ATTR.exec(match[1] ?? "")?.[1]);
-    const rawInner = match[2] ?? "";
+  while (cursor < html.length) {
+    const matchStart = lower.indexOf("<mark", cursor);
+    if (matchStart === -1) break;
+    const afterName = lower[matchStart + 5] ?? "";
+    if (afterName !== ">" && !/\s|\//.test(afterName)) {
+      cursor = matchStart + 5;
+      continue;
+    }
+    const openEnd = html.indexOf(">", matchStart + 5);
+    if (openEnd === -1) break;
+    const closeStart = lower.indexOf("</mark>", openEnd + 1);
+    if (closeStart === -1) break;
+
+    const attrs = html.slice(matchStart + 5, openEnd);
+    const rawInner = html.slice(openEnd + 1, closeStart);
+    const matchEnd = closeStart + 7;
+    cursor = matchEnd;
+
+    const color = normalizeHighlightColor(COLOR_ATTR.exec(attrs)?.[1]);
     const stripped = rawInner.replace(/<[^>]+>/g, "");
     const text = textFromMarkup(rawInner);
-    const matchStart = match.index ?? 0;
-    const matchEnd = matchStart + match[0].length;
     if (!text) {
       lastEnd = matchEnd;
       lastTrailingSpace = /\s$/.test(stripped);

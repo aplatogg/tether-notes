@@ -616,10 +616,10 @@ export default {
       if (request.method === "DELETE" && path === "/api/auth/account") {
         const atts = await env.DB.prepare(
           `SELECT a.path FROM note_attachments a
-           LEFT JOIN notes n ON n.id = a.note_id
-           WHERE a.user_id = ? OR n.user_id = ?`,
+           JOIN notes n ON n.id = a.note_id
+           WHERE n.user_id = ?`,
         )
-          .bind(auth.user.id, auth.user.id)
+          .bind(auth.user.id)
           .all();
         await deleteKvPathsBounded(
           env,
@@ -628,6 +628,14 @@ export default {
 
         const now = new Date().toISOString();
         await env.DB.batch([
+          env.DB.prepare(
+            `UPDATE note_attachments
+             SET user_id = (SELECT user_id FROM notes WHERE notes.id = note_attachments.note_id)
+             WHERE user_id = ? AND note_id IN (SELECT id FROM notes WHERE user_id != ?)`,
+          ).bind(auth.user.id, auth.user.id),
+          env.DB.prepare("DELETE FROM workspace_invites WHERE email = ?").bind(
+            auth.user.email.toLowerCase(),
+          ),
           env.DB.prepare(
             `UPDATE notes
              SET workspace_id = NULL,
@@ -1487,7 +1495,7 @@ export default {
         const attId = attDelMatch[1];
         if (!UUID_RE.test(attId)) return errorJson(request, "Invalid attachment ID", 400);
         const row = await env.DB.prepare(
-          `SELECT a.id, a.path, a.user_id, n.user_id AS note_owner_id
+          `SELECT a.id, a.note_id, a.path, a.user_id, n.user_id AS note_owner_id
            FROM note_attachments a
            JOIN notes n ON n.id = a.note_id
            WHERE a.id = ?`,
@@ -1495,8 +1503,15 @@ export default {
           .bind(attId)
           .first();
         if (!row) return errorJson(request, "Attachment not found", 404);
-        if (row.user_id !== auth.user.id && row.note_owner_id !== auth.user.id) {
-          return errorJson(request, "Only the attachment uploader or note owner can delete this attachment", 403);
+        const isNoteOwner = row.note_owner_id === auth.user.id;
+        const isAuthorizedUploader =
+          row.user_id === auth.user.id && (await canReadNote(env, row.note_id, auth.user.id)).canEdit;
+        if (!isNoteOwner && !isAuthorizedUploader) {
+          return errorJson(
+            request,
+            "Only the attachment uploader (with edit access) or note owner can delete this attachment",
+            403,
+          );
         }
         await env.ATTACHMENTS_KV.delete(`att:${row.path}`);
         await env.DB.prepare("DELETE FROM note_attachments WHERE id = ?").bind(attId).run();

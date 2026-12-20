@@ -303,13 +303,53 @@ export function sanitizeHtml(html: string): string {
 const PLAIN_TEXT_CACHE_LIMIT = 500;
 const plainTextCache = new Map<string, string>();
 
+function stripTagBlock(html: string, tagName: string): string {
+  const lower = html.toLowerCase();
+  const openPrefix = `<${tagName}`;
+  const closeTag = `</${tagName}>`;
+  let cursor = 0;
+  let out = "";
+  let noMoreClose = false;
+
+  while (cursor < html.length) {
+    const start = lower.indexOf(openPrefix, cursor);
+    if (start === -1) {
+      out += html.slice(cursor);
+      break;
+    }
+    const nextChar = lower[start + openPrefix.length] ?? "";
+    if (nextChar !== ">" && !/\s|\//.test(nextChar)) {
+      out += html.slice(cursor, start + openPrefix.length);
+      cursor = start + openPrefix.length;
+      continue;
+    }
+    const openEnd = html.indexOf(">", start + openPrefix.length);
+    if (openEnd === -1) {
+      out += html.slice(cursor);
+      break;
+    }
+    const closeStart = noMoreClose ? -1 : lower.indexOf(closeTag, openEnd + 1);
+    if (closeStart === -1) {
+      noMoreClose = true;
+      // No closing tag exists anywhere after this point: strip only the open tag token in O(1).
+      out += html.slice(cursor, start);
+      cursor = openEnd + 1;
+      continue;
+    }
+    out += html.slice(cursor, start);
+    cursor = closeStart + closeTag.length;
+  }
+
+  return out;
+}
+
 /**
  * Strips HTML tags and decodes common entities into plain text without spinning
  * up a full DOMPurify DOM tree parse on every list row and search keystroke.
  */
 function htmlToPlainTextFast(html: string): string {
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, "")
+  const withoutScripts = stripTagBlock(stripTagBlock(html, "script"), "style");
+  return withoutScripts
     .replace(/<br\s*\/?>/gi, "\n")
     .replace(/<\/(p|h1|h2|h3|h4|li|blockquote|pre|tr)>/gi, "\n")
     .replace(/<[^>]+>/g, "")

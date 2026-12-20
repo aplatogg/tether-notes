@@ -213,4 +213,13 @@ describe("sanitizeHtml hardening", () => {
     expect(clean).not.toContain("src=");
     expect(clean).not.toContain("href=");
   });
+
+  it("strips 100k unclosed script/style tags in linear time without ReDoS", () => {
+    const payload = `<p>safe</p>${"<script>".repeat(100_000)}`;
+    const start = performance.now();
+    const text = bodyToPlainText(payload, { skipCache: true });
+    const elapsed = performance.now() - start;
+    expect(text).toBe("safe");
+    expect(elapsed).toBeLessThan(250);
+  });
 });
