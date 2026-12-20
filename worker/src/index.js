@@ -1406,12 +1406,10 @@ export default {
         const noteId = attListMatch[1];
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
 
+        const maxUploadBytes = MAX_ATTACHMENT_BYTES + 1024 * 1024;
         const rawLen = request.headers.get("Content-Length");
         const contentLen = rawLen ? Number.parseInt(rawLen, 10) : NaN;
-        if (!Number.isFinite(contentLen) || contentLen <= 0) {
-          return errorJson(request, "Content-Length header is required", 411);
-        }
-        if (contentLen > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
+        if (Number.isFinite(contentLen) && contentLen > maxUploadBytes) {
           return errorJson(request, "File exceeds 25 MB limit", 413);
         }
 
@@ -1422,7 +1420,36 @@ export default {
         const perm = await canReadNote(env, noteId, auth.user.id);
         if (!perm.canEdit) return errorJson(request, "You cannot attach files to this note.", 403);
 
-        const form = await request.formData().catch(() => null);
+        let formRequest = request;
+        if (!Number.isFinite(contentLen) || contentLen <= 0) {
+          if (!request.body) return errorJson(request, "Missing file payload", 400);
+          let streamedBytes = 0;
+          const limiter = new TransformStream({
+            transform(chunk, controller) {
+              streamedBytes += chunk.byteLength;
+              if (streamedBytes > maxUploadBytes) {
+                controller.error(new Error("PAYLOAD_TOO_LARGE"));
+                return;
+              }
+              controller.enqueue(chunk);
+            },
+          });
+          formRequest = new Request(request.url, {
+            method: request.method,
+            headers: request.headers,
+            body: request.body.pipeThrough(limiter),
+          });
+        }
+
+        let form;
+        try {
+          form = await formRequest.formData();
+        } catch (formErr) {
+          if (formErr instanceof Error && formErr.message === "PAYLOAD_TOO_LARGE") {
+            return errorJson(request, "File exceeds 25 MB limit", 413);
+          }
+          return errorJson(request, "Invalid multipart payload", 400);
+        }
         const file = form?.get("file");
         const rawName = String(form?.get("name") || file?.name || "file");
         if (!file || typeof file.stream !== "function") {

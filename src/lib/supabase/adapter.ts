@@ -6,7 +6,7 @@ import type { SyncAdapter } from "@/lib/sync/engine";
 
 const timestampSchema = z.iso.datetime({ offset: true });
 
-export const MAX_NOTE_BODY_CHARS = 5_000_000;
+export const MAX_NOTE_BODY_CHARS = 1_800_000;
 
 const remoteNoteSchema = z
   .object({

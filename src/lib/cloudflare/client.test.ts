@@ -255,4 +255,32 @@ describe("CloudflareTetherClient", () => {
     expect(String(signOutCall?.[0])).toContain("/api/auth/signout");
     expect(JSON.parse(String((signOutCall?.[1] as RequestInit).body))).toEqual({ scope: "local" });
   });
+
+  it("verifies stored session in getSession() and clears revoked token on 401", async () => {
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-revoked-1234567890abcdef123456",
+        user: { id: "d3771376-b6af-4630-8159-b8165d82056d", email: "plato@example.com" },
+      }),
+    );
+
+    const fetchMock = vi
+      .fn()
+      .mockRejectedValueOnce(new TypeError("Network offline"))
+      .mockResolvedValueOnce({
+        ok: false,
+        status: 401,
+        json: async () => ({ error: "Authentication required" }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
+    const offlineRes = await client.auth.getSession();
+    expect(offlineRes.data.session?.user.id).toBe("d3771376-b6af-4630-8159-b8165d82056d");
+
+    const revokedRes = await client.auth.getSession();
+    expect(revokedRes.data.session).toBeNull();
+    expect(localStorage.getItem("tether:cf:session")).toBeNull();
+  });
 });

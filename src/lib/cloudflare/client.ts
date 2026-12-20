@@ -86,6 +86,7 @@ export class CloudflareTetherClient {
   readonly baseUrl: string;
   private listeners = new Set<AuthChangeCallback>();
   private storageListenerInstalled = false;
+  private verifiedSessionToken: string | null = null;
 
   constructor(baseUrl: string = readCloudflareApiUrl()) {
     this.baseUrl = baseUrl.replace(/\/+$/u, "");
@@ -157,7 +158,22 @@ export class CloudflareTetherClient {
     }> => {
       const session = readStoredSession();
       if (!session) {
+        this.verifiedSessionToken = null;
         return { data: { session: null }, error: null };
+      }
+      const isOnline = typeof navigator === "undefined" || navigator.onLine !== false;
+      if (isOnline && this.verifiedSessionToken !== session.access_token) {
+        try {
+          await this.request<{ user: CloudflareUser }>("/api/auth/me", { method: "GET" }, true);
+          this.verifiedSessionToken = session.access_token;
+        } catch {
+          const after = readStoredSession();
+          if (!after) {
+            this.verifiedSessionToken = null;
+            return { data: { session: null }, error: null };
+          }
+          // Transient network/offline error: preserve local-first session.
+        }
       }
       return { data: { session }, error: null };
     },

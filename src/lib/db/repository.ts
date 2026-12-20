@@ -17,7 +17,13 @@ export const noteSchema = z
     id: z.string().min(1),
     userId: userIdSchema,
     title: z.string().max(500),
-    body: z.string().max(5_000_000),
+    body: z
+      .string()
+      .max(1_800_000)
+      .refine(
+        (value) => new TextEncoder().encode(value).byteLength <= 1_800_000,
+        "Note body exceeds 1.8 MB sync limit",
+      ),
     tags: z.array(z.string().max(50)).max(20),
     isPinned: z.boolean(),
     isArchived: z.boolean(),
