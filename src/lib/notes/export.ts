@@ -224,24 +224,34 @@ const importNoteSchema = z
   })
   .strip();
 
-export function exportNotesJson(notes: readonly Note[]): string {
-  return JSON.stringify(
-    {
-      app: "tether-notes",
-      version: 1,
-      exportedAt: new Date().toISOString(),
-      notes: notes.map((note) => {
-        const copy = { ...note } as Record<string, unknown>;
-        delete copy.lastSyncError;
-        delete copy.shared;
-        delete copy.sharedFor;
-        delete copy.ownerEmail;
-        return copy;
-      }),
-    },
-    null,
-    2,
-  );
+export interface ExportWorkspace {
+  id: string;
+  name: string;
+  role: string;
+  isFallback?: boolean;
+}
+
+export function exportNotesJson(
+  notes: readonly Note[],
+  workspaces?: readonly ExportWorkspace[],
+): string {
+  const payload: Record<string, unknown> = {
+    app: "tether-notes",
+    version: 1,
+    exportedAt: new Date().toISOString(),
+  };
+  if (workspaces && workspaces.length > 0) {
+    payload.workspaces = workspaces.map(({ id, name, role }) => ({ id, name, role }));
+  }
+  payload.notes = notes.map((note) => {
+    const copy = { ...note } as Record<string, unknown>;
+    delete copy.lastSyncError;
+    delete copy.shared;
+    delete copy.sharedFor;
+    delete copy.ownerEmail;
+    return copy;
+  });
+  return JSON.stringify(payload, null, 2);
 }
 
 function normalizeIsoTimestamp(value: string | null | undefined): string | null {

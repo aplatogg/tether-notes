@@ -1174,11 +1174,13 @@ async function handleDeleteForever() {
   }
 
   function handleExport() {
-    const own = (notesWithDraft ?? []).filter(
-      (note) => !note.shared && (!userId || !note.userId || note.userId === userId),
+    const backupNotes = (notesWithDraft ?? []).filter(
+      (note) =>
+        Boolean(note.workspaceId) ||
+        (!note.shared && (!userId || !note.userId || note.userId === userId)),
     );
     const stamp = new Date().toISOString().slice(0, 10);
-    downloadText(`tether-notes-${stamp}.json`, exportNotesJson(own));
+    downloadText(`tether-notes-${stamp}.json`, exportNotesJson(backupNotes, displayedWorkspaces));
   }
 
   async function handleImportFile(file: File | undefined) {

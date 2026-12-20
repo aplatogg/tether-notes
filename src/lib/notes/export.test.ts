@@ -168,4 +168,26 @@ describe("export/import JSON round-trip", () => {
     expect(tiptapTaskAndVoice).toContain("- [ ] Parent task\n  - [x] Nested child");
     expect(tiptapTaskAndVoice).toContain("[Voice note (01:23)] hello world");
   });
+
+  it("includes workspaces metadata and preserves workspace notes authored by other members", () => {
+    const personal = makeNote({ id: "p-1", userId: "u-me", workspaceId: null });
+    const memberWsNote = makeNote({ id: "w-1", userId: "u-hermes", workspaceId: "ws-hermes" });
+    const raw = exportNotesJson(
+      [personal, memberWsNote],
+      [
+        { id: "ws-hermes", name: "hermes", role: "owner" },
+        { id: "ws-abd", name: "abd jgo hack", role: "member", isFallback: true },
+      ],
+    );
+    const parsed = JSON.parse(raw);
+    expect(parsed.workspaces).toEqual([
+      { id: "ws-hermes", name: "hermes", role: "owner" },
+      { id: "ws-abd", name: "abd jgo hack", role: "member" },
+    ]);
+    expect(parsed.notes).toHaveLength(2);
+    expect(parsed.notes[1].workspaceId).toBe("ws-hermes");
+
+    const reimported = parseImportJson(raw);
+    expect(reimported).toHaveLength(2);
+  });
 });
