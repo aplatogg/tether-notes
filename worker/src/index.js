@@ -1,8 +1,11 @@
 const MIGRATION_SENTINEL = "__MIGRATE_FROM_SUPABASE__";
 const MAX_NOTE_BODY_BYTES = 1_800_000;
 const MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024;
+const MAX_ATTACHMENTS_PER_NOTE = 25;
+const MAX_USER_ATTACHMENT_BYTES = 200 * 1024 * 1024;
 const MAX_KV_DELETE_BATCH = 40;
 const SESSION_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const MAX_ISO_YEAR_MS = Date.UTC(2100, 0, 1);
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
@@ -112,7 +115,7 @@ async function verifyPassword(password, storedHash) {
   return constantTimeEqual(toHex(new Uint8Array(bits)), expected);
 }
 
-async function signAttachmentUrl(env, path, exp, download) {
+async function signAttachmentUrl(env, uid, path, exp, download) {
   const secret = env.ATTACH_SIGNING_KEY;
   if (!secret) {
     throw new Error("Attachment signing key is not configured");
@@ -124,7 +127,7 @@ async function signAttachmentUrl(env, path, exp, download) {
     false,
     ["sign"],
   );
-  const payload = `${path}:${exp}:${download || ""}`;
+  const payload = `${uid}:${path}:${exp}:${download || ""}`;
   const sig = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
   return toHex(new Uint8Array(sig));
 }
@@ -150,6 +153,12 @@ async function checkD1RateLimit(env, bucket, subject, maxRequests, windowSeconds
   )
     .bind(key, resetAt, nowSec, nowSec)
     .first();
+  if (Math.random() < 0.05) {
+    await env.DB.prepare("DELETE FROM rate_limits WHERE reset_at <= ?")
+      .bind(nowSec)
+      .run()
+      .catch(() => {});
+  }
   const count = Number(row?.count ?? 1);
   return count <= maxRequests;
 }
@@ -211,6 +220,16 @@ function sanitizeTags(raw) {
 
 function isValidIsoTimestamp(value) {
   return typeof value === "string" && ISO_DATE_RE.test(value) && Number.isFinite(Date.parse(value));
+}
+
+function canonicalIso(value, { clampFutureMs = null } = {}) {
+  if (!isValidIsoTimestamp(value)) return null;
+  let ms = Date.parse(value);
+  if (!Number.isFinite(ms) || ms < 0 || ms > MAX_ISO_YEAR_MS) return null;
+  if (clampFutureMs !== null) {
+    ms = Math.min(ms, Date.now() + clampFutureMs);
+  }
+  return new Date(ms).toISOString();
 }
 
 function serializeNoteRow(row) {
@@ -362,32 +381,42 @@ export default {
         });
       }
 
-      // Signed attachment download/preview (streamed from KV)
+      // Signed attachment download/preview (re-verifies ACL & streams from KV)
       if (request.method === "GET" && path === "/api/attachments/file") {
+        const uid = url.searchParams.get("uid") || "";
         const attPath = url.searchParams.get("path") || "";
         const exp = Number.parseInt(url.searchParams.get("exp") || "0", 10);
         const sig = url.searchParams.get("sig") || "";
         const download = url.searchParams.get("download") || "";
-        if (!attPath || !Number.isFinite(exp) || !sig || exp < Math.floor(Date.now() / 1000)) {
+        if (!UUID_RE.test(uid) || !attPath || !Number.isFinite(exp) || !sig || exp < Math.floor(Date.now() / 1000)) {
           return errorJson(request, "Signed URL expired or invalid", 403);
         }
-        const expectedSig = await signAttachmentUrl(env, attPath, exp, download);
+        const expectedSig = await signAttachmentUrl(env, uid, attPath, exp, download);
         if (!constantTimeEqual(sig, expectedSig)) {
           return errorJson(request, "Invalid signature", 403);
         }
+        const attRow = await env.DB.prepare("SELECT note_id FROM note_attachments WHERE path = ?")
+          .bind(attPath)
+          .first();
+        if (!attRow) return errorJson(request, "Attachment not found", 404);
+        const perm = await canReadNote(env, attRow.note_id, uid);
+        if (!perm.allowed) return errorJson(request, "Forbidden", 403);
+
         const { value, metadata } = await env.ATTACHMENTS_KV.getWithMetadata(`att:${attPath}`, {
           type: "stream",
         });
         if (!value) return errorJson(request, "Attachment not found", 404);
+        const safeName = sanitizeFileName(metadata?.name || "file");
+        const safeMime = safeAttachmentMime(metadata?.mime, safeName);
         const headers = new Headers({
           ...corsHeadersFor(request),
-          "Content-Type": metadata?.mime || "application/octet-stream",
+          "Content-Type": safeMime,
           "X-Content-Type-Options": "nosniff",
           "Content-Security-Policy": "sandbox",
           "Cache-Control": "private, max-age=300",
         });
         if (download) {
-          const fname = download === "1" ? (metadata?.name || "file") : sanitizeFileName(download);
+          const fname = download === "1" ? safeName : sanitizeFileName(download);
           headers.set("Content-Disposition", `attachment; filename="${fname}"`);
         }
         return new Response(value, { status: 200, headers });
@@ -442,15 +471,8 @@ export default {
 
       if (request.method === "POST" && path === "/api/auth/signin") {
         const ip = getClientIp(request);
-        const body = await request.json().catch(() => null);
-        const email = String(body?.email || "").trim().toLowerCase();
-        const password = String(body?.password || "");
-
         const ipAllowed = await checkD1RateLimit(env, "signin-ip", ip, 15, 900);
-        const emailAllowed = email
-          ? await checkD1RateLimit(env, "signin-email", email, 20, 900)
-          : true;
-        if (!ipAllowed || !emailAllowed) {
+        if (!ipAllowed) {
           return new Response(
             JSON.stringify({ error: "Too many login attempts. Please try again later." }),
             {
@@ -464,48 +486,98 @@ export default {
           );
         }
 
-        if (!email || !password || password.length > 128) {
+        const body = await request.json().catch(() => null);
+        const email = String(body?.email || "").trim().toLowerCase();
+        const password = String(body?.password || "");
+
+        if (email && email.length <= 254 && email.includes("@")) {
+          const emailHash = await sha256Hex(email);
+          const pairAllowed = await checkD1RateLimit(
+            env,
+            "signin-ip-email",
+            `${ip}:${emailHash}`,
+            10,
+            900,
+          );
+          if (!pairAllowed) {
+            return new Response(
+              JSON.stringify({ error: "Too many login attempts. Please try again later." }),
+              {
+                status: 429,
+                headers: {
+                  "Content-Type": "application/json; charset=utf-8",
+                  "Retry-After": "900",
+                  ...corsHeadersFor(request),
+                },
+              },
+            );
+          }
+        }
+
+        if (!email || email.length > 254 || !password || password.length > 128) {
           return errorJson(request, "Invalid login credentials", 401);
         }
 
         let user = await env.DB.prepare("SELECT id, email, password_hash FROM users WHERE email = ?")
           .bind(email)
           .first();
+        let authenticated = false;
 
         if (user && user.password_hash !== MIGRATION_SENTINEL) {
-          const ok = await verifyPassword(password, user.password_hash);
-          if (!ok) return errorJson(request, "Invalid login credentials", 401);
-        } else {
-          const sbUser = await verifySupabaseBridge(env, email, password);
-          if (!sbUser) return errorJson(request, "Invalid login credentials", 401);
+          authenticated = await verifyPassword(password, user.password_hash);
+        }
 
-          const deleted = await env.DB.prepare("SELECT 1 AS ok FROM deleted_users WHERE id = ?")
-            .bind(sbUser.id)
+        if (!authenticated) {
+          const hasSentinel = await env.DB.prepare(
+            "SELECT 1 AS ok FROM users WHERE password_hash = ? LIMIT 1",
+          )
+            .bind(MIGRATION_SENTINEL)
             .first();
-          if (deleted) return errorJson(request, "Invalid login credentials", 401);
 
-          const newHash = await hashPassword(password);
-          const now = new Date().toISOString();
-          const byId = await env.DB.prepare("SELECT id, password_hash FROM users WHERE id = ?")
-            .bind(sbUser.id)
-            .first();
-          if (byId) {
-            if (byId.password_hash !== MIGRATION_SENTINEL) {
-              return errorJson(request, "Invalid login credentials", 401);
+          if (hasSentinel) {
+            const sbUser = await verifySupabaseBridge(env, email, password);
+            if (sbUser) {
+              const deleted = await env.DB.prepare("SELECT 1 AS ok FROM deleted_users WHERE id = ?")
+                .bind(sbUser.id)
+                .first();
+              const byId = deleted
+                ? null
+                : await env.DB.prepare("SELECT id, password_hash FROM users WHERE id = ?")
+                    .bind(sbUser.id)
+                    .first();
+
+              if (byId && byId.password_hash === MIGRATION_SENTINEL) {
+                const newHash = await hashPassword(password);
+                const squatter = await env.DB.prepare("SELECT id FROM users WHERE email = ? AND id != ?")
+                  .bind(sbUser.email, sbUser.id)
+                  .first();
+                if (squatter) {
+                  await env.DB.batch([
+                    env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(squatter.id),
+                    env.DB.prepare("UPDATE users SET email = ? WHERE id = ?").bind(
+                      `reclaimed-${squatter.id}@reclaimed.local`,
+                      squatter.id,
+                    ),
+                    env.DB.prepare(
+                      "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
+                    ).bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL),
+                  ]);
+                } else {
+                  await env.DB.prepare(
+                    "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
+                  )
+                    .bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL)
+                    .run();
+                }
+                user = { id: sbUser.id, email: sbUser.email };
+                authenticated = true;
+              }
             }
-            await env.DB.prepare(
-              "UPDATE users SET email = ?, password_hash = ? WHERE id = ? AND password_hash = ?",
-            )
-              .bind(sbUser.email, newHash, sbUser.id, MIGRATION_SENTINEL)
-              .run();
-          } else {
-            await env.DB.prepare(
-              "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
-            )
-              .bind(sbUser.id, sbUser.email, newHash, now)
-              .run();
           }
-          user = { id: sbUser.id, email: sbUser.email };
+        }
+
+        if (!authenticated || !user) {
+          return errorJson(request, "Invalid login credentials", 401);
         }
 
         const accessToken = await createSession(env, user.id);
@@ -557,9 +629,11 @@ export default {
         const now = new Date().toISOString();
         await env.DB.batch([
           env.DB.prepare(
-            `UPDATE notes SET workspace_id = NULL, updated_at = ?
+            `UPDATE notes
+             SET workspace_id = NULL,
+                 updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
              WHERE workspace_id IN (SELECT id FROM workspaces WHERE owner_id = ?)`,
-          ).bind(now, auth.user.id),
+          ).bind(now, now, auth.user.id),
           env.DB.prepare("DELETE FROM workspaces WHERE owner_id = ?").bind(auth.user.id),
           env.DB.prepare(
             "INSERT OR REPLACE INTO deleted_users (id, deleted_at) VALUES (?, ?)",
@@ -707,15 +781,27 @@ export default {
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
         const row = await request.json().catch(() => null);
         if (!row || row.id !== noteId) return errorJson(request, "Invalid note payload", 400);
-        if (!isValidIsoTimestamp(row.created_at) || !isValidIsoTimestamp(row.updated_at)) {
+
+        const createdAt = canonicalIso(row.created_at, { clampFutureMs: 60_000 });
+        const updatedAt = canonicalIso(row.updated_at, { clampFutureMs: 60_000 });
+        if (!createdAt || !updatedAt) {
           return errorJson(request, "Invalid note timestamps", 400);
         }
-        if (row.reminder_at !== null && row.reminder_at !== undefined && !isValidIsoTimestamp(row.reminder_at)) {
+        const reminderAt =
+          row.reminder_at !== null && row.reminder_at !== undefined
+            ? canonicalIso(row.reminder_at)
+            : null;
+        if (row.reminder_at !== null && row.reminder_at !== undefined && !reminderAt) {
           return errorJson(request, "Invalid reminder timestamp", 400);
         }
-        if (row.deleted_at !== null && row.deleted_at !== undefined && !isValidIsoTimestamp(row.deleted_at)) {
+        const deletedAt =
+          row.deleted_at !== null && row.deleted_at !== undefined
+            ? canonicalIso(row.deleted_at, { clampFutureMs: 60_000 })
+            : null;
+        if (row.deleted_at !== null && row.deleted_at !== undefined && !deletedAt) {
           return errorJson(request, "Invalid deleted timestamp", 400);
         }
+
         const lockHash = row.lock_hash ?? null;
         if (lockHash !== null && (typeof lockHash !== "string" || lockHash.length > 256)) {
           return errorJson(request, "Invalid lock hash", 400);
@@ -788,12 +874,12 @@ export default {
             row.is_pinned ? 1 : 0,
             row.is_archived ? 1 : 0,
             lockHash,
-            row.reminder_at ?? null,
+            reminderAt,
             String(row.folder ?? "").slice(0, 60),
             targetWs,
-            row.deleted_at ?? null,
-            row.created_at,
-            row.updated_at,
+            deletedAt,
+            createdAt,
+            updatedAt,
           )
           .run();
 
@@ -807,6 +893,7 @@ export default {
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
         const row = await request.json().catch(() => null);
         const existing = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
+        const now = new Date().toISOString();
 
         if (!existing) {
           if (row && row.user_id === auth.user.id) {
@@ -815,6 +902,9 @@ export default {
               return errorJson(request, "Note body exceeds D1 size limit", 413);
             }
             const lockHash = row.lock_hash ?? null;
+            if (lockHash !== null && (typeof lockHash !== "string" || lockHash.length > 256)) {
+              return errorJson(request, "Invalid lock hash", 400);
+            }
             const targetWs = lockHash ? null : (row.workspace_id ?? null);
             if (targetWs !== null) {
               if (!UUID_RE.test(String(targetWs))) return errorJson(request, "Invalid workspace ID", 400);
@@ -822,10 +912,10 @@ export default {
                 return errorJson(request, "Not a member of target workspace", 403);
               }
             }
-            const now = new Date().toISOString();
-            const createdAt = isValidIsoTimestamp(row.created_at) ? row.created_at : now;
-            const updatedAt = isValidIsoTimestamp(row.updated_at) ? row.updated_at : now;
-            const deletedAt = isValidIsoTimestamp(row.deleted_at) ? row.deleted_at : now;
+            const createdAt = canonicalIso(row.created_at, { clampFutureMs: 60_000 }) || now;
+            const updatedAt = canonicalIso(row.updated_at, { clampFutureMs: 60_000 }) || now;
+            const deletedAt = canonicalIso(row.deleted_at, { clampFutureMs: 60_000 }) || now;
+            const reminderAt = canonicalIso(row.reminder_at);
             await env.DB.prepare(
               `INSERT INTO notes (
                  id, user_id, title, body, tags, is_pinned, is_archived, lock_hash,
@@ -841,7 +931,7 @@ export default {
                 row.is_pinned ? 1 : 0,
                 row.is_archived ? 1 : 0,
                 lockHash,
-                isValidIsoTimestamp(row.reminder_at) ? row.reminder_at : null,
+                reminderAt,
                 String(row.folder ?? "").slice(0, 60),
                 targetWs,
                 deletedAt,
@@ -862,6 +952,9 @@ export default {
         if (!canEdit) return errorJson(request, "You cannot delete this note", 403);
 
         const nextLockHash = row && "lock_hash" in row ? (row.lock_hash ?? null) : existing.lock_hash;
+        if (nextLockHash !== null && (typeof nextLockHash !== "string" || nextLockHash.length > 256)) {
+          return errorJson(request, "Invalid lock hash", 400);
+        }
         const requestedWs =
           row && "workspace_id" in row ? (row.workspace_id ?? null) : existing.workspace_id;
         const targetWs = nextLockHash ? null : requestedWs;
@@ -884,9 +977,12 @@ export default {
         if (new TextEncoder().encode(bodyStr).byteLength > MAX_NOTE_BODY_BYTES) {
           return errorJson(request, "Note body exceeds D1 size limit", 413);
         }
-        const now = new Date().toISOString();
-        const updatedAt = isValidIsoTimestamp(row?.updated_at) ? row.updated_at : now;
-        const deletedAt = isValidIsoTimestamp(row?.deleted_at) ? row.deleted_at : now;
+        const updatedAt = canonicalIso(row?.updated_at, { clampFutureMs: 60_000 }) || now;
+        const deletedAt = canonicalIso(row?.deleted_at, { clampFutureMs: 60_000 }) || now;
+        const reminderAt =
+          row && "reminder_at" in row
+            ? (row.reminder_at ? canonicalIso(row.reminder_at) : null)
+            : existing.reminder_at;
 
         await env.DB.prepare(
           `UPDATE notes SET
@@ -902,9 +998,7 @@ export default {
             row?.is_pinned !== undefined ? (row.is_pinned ? 1 : 0) : existing.is_pinned,
             row?.is_archived !== undefined ? (row.is_archived ? 1 : 0) : existing.is_archived,
             nextLockHash,
-            row && "reminder_at" in row
-              ? (isValidIsoTimestamp(row.reminder_at) ? row.reminder_at : null)
-              : existing.reminder_at,
+            reminderAt,
             row?.folder !== undefined ? String(row.folder).slice(0, 60) : existing.folder,
             targetWs,
             deletedAt,
@@ -991,8 +1085,11 @@ export default {
         const now = new Date().toISOString();
         await env.DB.batch([
           env.DB.prepare(
-            "UPDATE notes SET workspace_id = NULL, updated_at = ? WHERE workspace_id = ?",
-          ).bind(now, wsId),
+            `UPDATE notes
+             SET workspace_id = NULL,
+                 updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+             WHERE workspace_id = ?`,
+          ).bind(now, now, wsId),
           env.DB.prepare("DELETE FROM workspaces WHERE id = ?").bind(wsId),
         ]);
         return json(request, { ok: true });
@@ -1025,7 +1122,9 @@ export default {
         if (role !== "owner") return errorJson(request, "Only the workspace owner can invite members", 403);
         const body = await request.json().catch(() => null);
         const email = String(body?.email || "").trim().toLowerCase();
-        if (!email || !email.includes("@")) return errorJson(request, "Valid email is required", 400);
+        if (!email || !email.includes("@") || email.length > 254) {
+          return errorJson(request, "Valid email is required", 400);
+        }
 
         const targetUser = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
           .bind(email)
@@ -1050,11 +1149,19 @@ export default {
         const role = await getWorkspaceRole(env, wsId, auth.user.id);
         if (role !== "owner") return errorJson(request, "Only the workspace owner can remove members", 403);
         if (targetUserId === auth.user.id) return errorJson(request, "Owner cannot be removed", 400);
-        await env.DB.prepare(
-          "DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-        )
-          .bind(wsId, targetUserId)
-          .run();
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?").bind(
+            wsId,
+            targetUserId,
+          ),
+          env.DB.prepare(
+            `UPDATE notes
+             SET workspace_id = NULL,
+                 updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+             WHERE workspace_id = ? AND user_id = ?`,
+          ).bind(now, now, wsId, targetUserId),
+        ]);
         return json(request, { ok: true });
       }
 
@@ -1065,11 +1172,19 @@ export default {
         const role = await getWorkspaceRole(env, wsId, auth.user.id);
         if (!role) return errorJson(request, "Not a workspace member", 403);
         if (role === "owner") return errorJson(request, "Owner cannot leave workspace", 400);
-        await env.DB.prepare(
-          "DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?",
-        )
-          .bind(wsId, auth.user.id)
-          .run();
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM workspace_members WHERE workspace_id = ? AND user_id = ?").bind(
+            wsId,
+            auth.user.id,
+          ),
+          env.DB.prepare(
+            `UPDATE notes
+             SET workspace_id = NULL,
+                 updated_at = CASE WHEN updated_at > ? THEN updated_at ELSE ? END
+             WHERE workspace_id = ? AND user_id = ?`,
+          ).bind(now, now, wsId, auth.user.id),
+        ]);
         return json(request, { ok: true });
       }
 
@@ -1282,9 +1397,18 @@ export default {
       if (request.method === "POST" && attListMatch) {
         const noteId = attListMatch[1];
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
-        const contentLen = Number.parseInt(request.headers.get("Content-Length") || "0", 10);
-        if (Number.isFinite(contentLen) && contentLen > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
+
+        const rawLen = request.headers.get("Content-Length");
+        const contentLen = rawLen ? Number.parseInt(rawLen, 10) : NaN;
+        if (!Number.isFinite(contentLen) || contentLen <= 0) {
+          return errorJson(request, "Content-Length header is required", 411);
+        }
+        if (contentLen > MAX_ATTACHMENT_BYTES + 1024 * 1024) {
           return errorJson(request, "File exceeds 25 MB limit", 413);
+        }
+
+        if (!(await checkD1RateLimit(env, "att-upload", auth.user.id, 30, 900))) {
+          return errorJson(request, "Too many attachment uploads. Please wait.", 429);
         }
 
         const perm = await canReadNote(env, noteId, auth.user.id);
@@ -1299,6 +1423,25 @@ export default {
         if (file.size > MAX_ATTACHMENT_BYTES) {
           return errorJson(request, "File exceeds 25 MB limit", 413);
         }
+
+        const noteCountRow = await env.DB.prepare(
+          "SELECT COUNT(*) AS cnt FROM note_attachments WHERE note_id = ?",
+        )
+          .bind(noteId)
+          .first();
+        if (Number(noteCountRow?.cnt ?? 0) >= MAX_ATTACHMENTS_PER_NOTE) {
+          return errorJson(request, `Maximum ${MAX_ATTACHMENTS_PER_NOTE} attachments per note`, 413);
+        }
+
+        const userUsageRow = await env.DB.prepare(
+          "SELECT COALESCE(SUM(size_bytes), 0) AS total_bytes FROM note_attachments WHERE user_id = ?",
+        )
+          .bind(auth.user.id)
+          .first();
+        if (Number(userUsageRow?.total_bytes ?? 0) + file.size > MAX_USER_ATTACHMENT_BYTES) {
+          return errorJson(request, "Account attachment storage quota exceeded (200 MB)", 413);
+        }
+
         const safeName = sanitizeFileName(rawName);
         const contentType = safeAttachmentMime(file.type, safeName);
         const attId = crypto.randomUUID();
@@ -1365,8 +1508,8 @@ export default {
         const attPath = String(body?.path || "");
         const rawExp = Number(body?.expiresSeconds);
         const expiresSeconds = Number.isFinite(rawExp)
-          ? Math.min(86400, Math.max(60, Math.trunc(rawExp)))
-          : 3600;
+          ? Math.min(900, Math.max(60, Math.trunc(rawExp)))
+          : 300;
         const download = body?.download ? (typeof body.download === "string" ? body.download : "1") : "";
         const row = await env.DB.prepare("SELECT note_id FROM note_attachments WHERE path = ?")
           .bind(attPath)
@@ -1376,8 +1519,13 @@ export default {
         if (!perm.allowed) return errorJson(request, "Forbidden", 403);
 
         const exp = Math.floor(Date.now() / 1000) + expiresSeconds;
-        const sig = await signAttachmentUrl(env, attPath, exp, download);
-        const params = new URLSearchParams({ path: attPath, exp: String(exp), sig });
+        const sig = await signAttachmentUrl(env, auth.user.id, attPath, exp, download);
+        const params = new URLSearchParams({
+          uid: auth.user.id,
+          path: attPath,
+          exp: String(exp),
+          sig,
+        });
         if (download) params.set("download", download);
         return json(request, { signedUrl: `${url.origin}/api/attachments/file?${params.toString()}` });
       }

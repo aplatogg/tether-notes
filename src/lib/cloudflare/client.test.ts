@@ -160,4 +160,99 @@ describe("CloudflareTetherClient", () => {
     expect(onWorkspaceChange).toHaveBeenCalledTimes(1);
     expect(wsEventSpy).toHaveBeenCalledTimes(1);
   });
+
+  it("emits onRemoteNote only for changed notes and defaults signOut to scope local", async () => {
+    vi.useFakeTimers();
+    localStorage.setItem(
+      "tether:cf:session",
+      JSON.stringify({
+        access_token: "cf-tok-1234567890abcdef1234567890abcdef",
+        user: { id: "d3771376-b6af-4630-8159-b8165d82056d", email: "plato@example.com" },
+      }),
+    );
+
+    const n1 = {
+      id: "11111111-1111-4111-8111-111111111111",
+      user_id: "d3771376-b6af-4630-8159-b8165d82056d",
+      title: "Unchanged",
+      body: "<p>same</p>",
+      tags: [],
+      is_pinned: false,
+      is_archived: false,
+      lock_hash: null,
+      reminder_at: null,
+      folder: "",
+      workspace_id: null,
+      deleted_at: null,
+      created_at: "2026-12-20T00:00:00.000Z",
+      updated_at: "2026-12-20T00:00:00.000Z",
+    };
+    const n2 = {
+      ...n1,
+      id: "22222222-2222-4222-8222-222222222222",
+      title: "Changed",
+      updated_at: "2026-12-20T00:05:00.000Z",
+    };
+
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          notes: [
+            { id: n1.id, updated_at: n1.updated_at },
+            { id: n2.id, updated_at: "2026-12-20T00:00:00.000Z" },
+          ],
+          wsHash: "ws1:VPS:owner|",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          notes: [
+            { id: n1.id, updated_at: n1.updated_at },
+            { id: n2.id, updated_at: n2.updated_at },
+          ],
+          wsHash: "ws1:VPS:owner|",
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          ownRows: [n1, n2],
+          grantedRows: [],
+          shareMeta: { owners: [], groups: [] },
+        }),
+      })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: async () => ({ ok: true }),
+      });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const client = new CloudflareTetherClient("https://tether-api.example.workers.dev");
+    const adapter = createSupabaseSyncAdapter(client as unknown as SupabaseClient);
+    const onRemoteNote = vi.fn();
+    const stop = await adapter.subscribe?.(
+      "d3771376-b6af-4630-8159-b8165d82056d",
+      onRemoteNote,
+      vi.fn(),
+    );
+
+    await vi.advanceTimersByTimeAsync(30_000);
+    await stop?.();
+    vi.useRealTimers();
+
+    expect(onRemoteNote).toHaveBeenCalledTimes(1);
+    expect(onRemoteNote.mock.calls[0]?.[0]?.id).toBe(n2.id);
+
+    await client.auth.signOut();
+    const signOutCall = fetchMock.mock.calls[3];
+    expect(String(signOutCall?.[0])).toContain("/api/auth/signout");
+    expect(JSON.parse(String((signOutCall?.[1] as RequestInit).body))).toEqual({ scope: "local" });
+  });
 });

@@ -255,8 +255,8 @@ export class CloudflareTetherClient {
       error: Error | null;
     }> => {
       const session = readStoredSession();
-      const scope = options?.scope ?? "global";
-      if (scope !== "local" && session?.access_token) {
+      const scope = options?.scope ?? "local";
+      if (session?.access_token) {
         try {
           await this.request(
             "/api/auth/signout",

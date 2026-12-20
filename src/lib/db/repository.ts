@@ -80,9 +80,9 @@ function errorMessage(error: unknown): string {
 
 function advanceIfBehind(nowIso: string, previousIso?: string | null): string {
   if (!previousIso) return nowIso;
-  if (compareIsoTimestamps(nowIso, previousIso) >= 0) return nowIso;
+  if (compareIsoTimestamps(nowIso, previousIso) > 0) return nowIso;
   const prevMs = Date.parse(previousIso);
-  if (Number.isNaN(prevMs)) return nowIso;
+  if (Number.isNaN(prevMs) || prevMs >= Date.UTC(9999, 0, 1)) return nowIso;
   return new Date(prevMs + 1).toISOString();
 }
 

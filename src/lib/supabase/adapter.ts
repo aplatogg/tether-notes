@@ -401,6 +401,7 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
       let stopped = false;
       let lastWsSignature: string | null = null;
       let consecutiveErrors = 0;
+      knownUpdatedAt.clear();
 
       try {
         const initial = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
@@ -429,11 +430,11 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
 
           const digestEntries = digest.notes ?? [];
           const nextIds = new Set<string>();
-          let hasChanges = false;
+          const changedIds = new Set<string>();
           for (const item of digestEntries) {
             nextIds.add(item.id);
             if (knownUpdatedAt.get(item.id) !== item.updated_at) {
-              hasChanges = true;
+              changedIds.add(item.id);
             }
           }
 
@@ -444,11 +445,13 @@ function createCloudflareSyncAdapter(client: CloudflareTetherClient): SyncAdapte
             }
           }
 
-          if (hasChanges) {
+          if (changedIds.size > 0) {
             const notes = await pullCloudflareNotes(userId);
             if (stopped) return;
             for (const n of notes) {
-              void onRemoteNote(n);
+              if (changedIds.has(n.id)) {
+                await onRemoteNote(n);
+              }
             }
           }
 

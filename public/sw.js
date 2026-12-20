@@ -1,4 +1,4 @@
-const STATIC_CACHE = "tether-static-v12";
+const STATIC_CACHE = "tether-static-v13";
 const APP_SHELL = ["/", "/mini", "/offline", "/privacy", "/manifest.webmanifest", "/icon.svg", "/icon-maskable.svg", "/icon-192.png", "/icon-512.png", "/apple-touch-icon.png"];
 
 self.addEventListener("install", (event) => {

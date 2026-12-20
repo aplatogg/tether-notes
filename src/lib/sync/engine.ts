@@ -81,6 +81,7 @@ private readonly now: () => string;
   private runToken = 0;
   private resyncNeeded = false;
   private pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
+  private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private lastPullAt = 0;
 
   constructor(
@@ -211,6 +212,14 @@ async stop(): Promise<void> {
               phase: "error",
               error: errorMessage(error),
             });
+            if (this.adapter?.managesOwnPolling && this.reconnectTimer === null) {
+              this.reconnectTimer = globalThis.setTimeout(() => {
+                this.reconnectTimer = null;
+                if (!this.stopping && !this.stopped && this.active) {
+                  void this.ensureSubscription();
+                }
+              }, 30_000);
+            }
           },
           async (noteId) => {
             // A remote hard delete (e.g. trash purge on another device): atomically
@@ -291,6 +300,10 @@ async stop(): Promise<void> {
   }
 
   private stopPolling(): void {
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     if (this.pollTimer === null) return;
     globalThis.clearInterval(this.pollTimer);
     this.pollTimer = null;
@@ -356,6 +369,9 @@ async stop(): Promise<void> {
         }
         await this.pushOutbox();
         if (isCancelled()) return;
+        if (this.active && !this.stopping && !this.releaseSubscription && this.adapter?.subscribe) {
+          void this.ensureSubscription();
+        }
         const remaining = (await this.repository.listOutbox(this.userId)).length;
         this.setState({
           phase: "synced",

@@ -4,6 +4,7 @@ import { useEffect, useEffectEvent, useRef, useState } from "react";
 import { useLiveQuery } from "dexie-react-hooks";
 import { getNotesDatabase } from "@/lib/db/database";
 import { NotesRepository } from "@/lib/db/repository";
+import { compareIsoTimestamps } from "@/lib/notes/model";
 import { mirrorNotesToLocalDisk } from "@/lib/notes/local-mirror";
 import { createDraftNote } from "@/lib/notes/model";
 import { selectExpired } from "@/lib/notes/trash";
@@ -100,7 +101,11 @@ export function useNotesWorkspace(
       for (const local of localNotes ?? []) {
         if (local.syncStatus === "synced") continue;
         const remote = merged.get(local.id);
-        if (!remote || new Date(local.updatedAt).getTime() > new Date(remote.updatedAt).getTime()) {
+        if (
+          local.syncStatus === "error" ||
+          !remote ||
+          compareIsoTimestamps(local.updatedAt, remote.updatedAt) > 0
+        ) {
           merged.set(local.id, local);
         }
       }
