@@ -57,6 +57,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
   const [saveError, setSaveError] = useState<string | null>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const autoSaveRef = useRef(false);
+  const editingBaseRef = useRef<string | null>(null);
 
   // Prefill from share sheet / iOS Shortcut query params (?title=&text=&url=&save=1).
   useEffect(() => {
@@ -103,13 +104,14 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
           setSaveError("This note is locked, deleted, or read-only and cannot be updated.");
           return;
         }
-        await workspace.saveNote({ ...existing, title, body });
+        await workspace.saveNote({ ...existing, title, body }, editingBaseRef.current);
       } else {
         await workspace.createNote({ title, body, folder: DEFAULT_GROUP });
       }
 
       setText("");
       setEditingNoteId(null);
+      editingBaseRef.current = null;
       setSaved(true);
       window.setTimeout(() => setSaved(false), 1400);
       if (!targetId) await hideWindow();
@@ -149,7 +151,10 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
         onChange={(event) => {
           const next = event.target.value;
           setText(next);
-          if (!next.trim()) setEditingNoteId(null);
+          if (!next.trim()) {
+            setEditingNoteId(null);
+            editingBaseRef.current = null;
+          }
         }}
         onKeyDown={(event) => {
           if ((event.metaKey || event.ctrlKey) && event.key === "Enter") {
@@ -171,6 +176,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
             type="button"
             onClick={() => {
               setEditingNoteId(null);
+              editingBaseRef.current = null;
               setText("");
               textareaRef.current?.focus();
             }}
@@ -206,6 +212,7 @@ function MiniWorkspace({ userId, client }: { userId: string | null; client: Clou
                   }
                   const plain = isHtmlBody(note.body) ? bodyToPlainText(note.body) : note.body;
                   const combined = [note.title.trim(), plain.trim()].filter(Boolean).join("\n");
+                  editingBaseRef.current = note.updatedAt;
                   setText(combined);
                   setEditingNoteId(note.id);
                   textareaRef.current?.focus();

@@ -541,7 +541,7 @@ async stop(): Promise<void> {
     if (!isPartial) {
       this.lastPull = taggedNotes;
     } else {
-      const seed = this.lastPull ?? (await this.repository.list(this.userId));
+      const seed = await this.repository.list(this.userId);
       if (this.stopped || this.stopping || token !== this.runToken) return;
       const mergedMap = new Map<string, Note>();
       for (const note of seed) {

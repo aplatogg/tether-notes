@@ -2701,17 +2701,12 @@ function CloudWorkspace({
       }}
       onDeleteAccount={async (password: string) => {
         const currentUserId = session.user.id;
+        await client.request("/api/auth/account", {
+          method: "DELETE",
+          body: JSON.stringify({ password }),
+        });
         setAccountTransition("deleting");
         await new Promise((resolve) => window.setTimeout(resolve, 60));
-        try {
-          await client.request("/api/auth/account", {
-            method: "DELETE",
-            body: JSON.stringify({ password }),
-          });
-        } catch (err) {
-          setAccountTransition(null);
-          throw err;
-        }
         clearAiConfig();
         clearPlainTextCache();
         clearCachedWorkspaces(currentUserId);

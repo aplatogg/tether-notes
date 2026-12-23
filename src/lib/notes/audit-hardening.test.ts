@@ -1038,4 +1038,62 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       globalThis.clearInterval = origClearInterval;
     }
   });
+
+  it("Audit 53842cb #2: note written by another tab or /mini to shared IndexedDB appears in lastPull after sync()", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "crosstab@example.com");
+    const t0 = "2026-12-23T06:00:00.000Z";
+    const t1 = "2026-12-23T06:01:00.000Z";
+
+    const note1: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Tab A Note", body: "<p>one</p>" }),
+      createdAt: t0,
+      updatedAt: t0,
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${note1.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(note1, null)),
+    });
+
+    const client = createWorkerBackedClient(env);
+    await client.auth.signInWithPassword({ email: "crosstab@example.com", password: "Password123!" });
+    const adapter = createCloudflareSyncAdapter(client);
+    const db = createNotesDatabase(`crosstab-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    const repo = new NotesRepository(db, { now: () => t1 });
+    const engine = new SyncEngine(repo, adapter, u1.user.id, {
+      pollIntervalMs: 0,
+      sleep: async () => undefined,
+    });
+
+    // Initial sync in main window (Tab A)
+    await engine.sync();
+    expect(engine.getLastPull()?.map((n) => n.id)).toEqual([note1.id]);
+
+    // /mini (Tab B) creates note2 on server AND writes it to the shared IndexedDB
+    const note2: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Mini Created", body: "from mini" }),
+      createdAt: t1,
+      updatedAt: t1,
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${note2.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(note2, null)),
+    });
+    await repo.applyRemoteUpsert(note2);
+
+    // Tab A focuses and runs sync() -> pullDelta returns 0 changed remote rows,
+    // but seeding from shared IndexedDB must include note2 in getLastPull()!
+    await engine.sync();
+    const ids = engine.getLastPull()?.map((n) => n.id) ?? [];
+    expect(ids).toContain(note1.id);
+    expect(ids).toContain(note2.id);
+    await db.delete();
+  });
 });

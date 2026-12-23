@@ -991,7 +991,6 @@ export function RichEditor({
   const [slashMatch, setSlashMatch] = useState<SlashMatch | null>(null);
   const [slashIndex, setSlashIndex] = useState(0);
   const [noteLinkMatch, setNoteLinkMatch] = useState<SlashMatch | null>(null);
-  const [noteLinkOpenManual, setNoteLinkOpenManual] = useState(false);
   const [noteLinkIndex, setNoteLinkIndex] = useState(0);
   const [sketchOpen, setSketchOpen] = useState(false);
   const [voiceOpen, setVoiceOpen] = useState(false);
@@ -1186,8 +1185,7 @@ export function RichEditor({
     openImage: () => imageInputRef.current?.click(),
     openPdf: () => pdfInputRef.current?.click(),
     openNoteLink: () => {
-      setNoteLinkOpenManual(true);
-      setNoteLinkIndex(0);
+      editor?.chain().focus().insertContent("[[").run();
     },
   };
 
@@ -1204,12 +1202,12 @@ export function RichEditor({
   }, [slashMatch]);
 
   const noteLinkCandidates = useMemo(() => {
-    if (!noteLinkMatch && !noteLinkOpenManual) return [];
-    const q = noteLinkMatch?.query ?? "";
+    if (!noteLinkMatch) return [];
+    const q = noteLinkMatch.query;
     const list = allNotes.filter((n) => n.id !== currentNoteId);
     if (!q) return list.slice(0, 8);
     return list.filter((n) => n.title.toLowerCase().includes(q)).slice(0, 8);
-  }, [allNotes, currentNoteId, noteLinkMatch, noteLinkOpenManual]);
+  }, [allNotes, currentNoteId, noteLinkMatch]);
 
   function executeSlashCommand(cmd: SlashCommandItem) {
     if (!editor || !slashMatch) return;
@@ -1244,7 +1242,6 @@ export function RichEditor({
       ])
       .run();
     setNoteLinkMatch(null);
-    setNoteLinkOpenManual(false);
   }
 
   function handleInsertVoice(payload: VoiceNotePayload) {
@@ -1271,17 +1268,6 @@ export function RichEditor({
   }
 
   useEffect(() => {
-    if (!noteLinkOpenManual) return;
-    const closeOnOutside = (event: MouseEvent) => {
-      const target = event.target as Element | null;
-      if (target?.closest('.note-link-menu, [aria-label^="Link note"]')) return;
-      setNoteLinkOpenManual(false);
-    };
-    document.addEventListener("mousedown", closeOnOutside);
-    return () => document.removeEventListener("mousedown", closeOnOutside);
-  }, [noteLinkOpenManual]);
-
-  useEffect(() => {
     if (!editor) return;
     const handler = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
@@ -1294,12 +1280,11 @@ export function RichEditor({
       const inTextControl =
         document.activeElement instanceof HTMLInputElement ||
         document.activeElement instanceof HTMLTextAreaElement;
-      const pickerOpen = (noteLinkMatch || noteLinkOpenManual) && !inTextControl && (editor.isFocused || noteLinkOpenManual);
+      const pickerOpen = Boolean(noteLinkMatch) && !inTextControl && editor.isFocused;
       if (pickerOpen && event.key === "Escape") {
         event.preventDefault();
         event.stopPropagation();
         setNoteLinkMatch(null);
-        setNoteLinkOpenManual(false);
         return;
       }
       const activeNotePicker = pickerOpen && noteLinkCandidates.length > 0;
@@ -1327,7 +1312,6 @@ export function RichEditor({
           event.preventDefault();
           event.stopPropagation();
           setNoteLinkMatch(null);
-          setNoteLinkOpenManual(false);
           return;
         }
       }
@@ -1364,7 +1348,7 @@ export function RichEditor({
     window.addEventListener("keydown", handler, true);
     return () => window.removeEventListener("keydown", handler, true);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkOpenManual, noteLinkCandidates, noteLinkIndex]);
+  }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkCandidates, noteLinkIndex]);
 
   useEffect(() => {
     if (!editor || isDirty) return;
@@ -1442,8 +1426,7 @@ export function RichEditor({
           onOpenSketch={() => setSketchOpen(true)}
           onOpenVoice={() => setVoiceOpen(true)}
           onOpenNoteLink={() => {
-            setNoteLinkOpenManual((prev) => !prev);
-            setNoteLinkIndex(0);
+            editor.chain().focus().insertContent("[[").run();
           }}
           className={mobileToolbarOpen ? "is-mobile-open" : ""}
         />
@@ -1530,7 +1513,7 @@ export function RichEditor({
             </div>
           ) : null}
 
-          {(noteLinkMatch || noteLinkOpenManual) && !readOnly ? (
+          {noteLinkMatch && !readOnly ? (
             <div className="slash-menu note-link-menu" role="listbox" aria-label="Link to note">
               {noteLinkCandidates.length > 0 ? (
                 noteLinkCandidates.map((item, idx) => (
@@ -1601,8 +1584,7 @@ export function RichEditor({
             type="button"
             onMouseDown={(event) => event.preventDefault()}
             onClick={() => {
-              setNoteLinkOpenManual((prev) => !prev);
-              setNoteLinkIndex(0);
+              editor.chain().focus().insertContent("[[").run();
             }}
             aria-label="Link note"
             title="Link note"
