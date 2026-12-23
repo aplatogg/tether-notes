@@ -1075,10 +1075,10 @@ export function NoteEditor({
 
           {grantsOpen && !readOnly ? (
             <div className="pin-backdrop" role="dialog" aria-modal="true" aria-label="Share with users">
-              <div className="pin-dialog">
+              <div className="pin-dialog members-dialog">
                 <h2>Share with a user</h2>
                 <p>
-                  Enter a registered Tether Notes account email. They can read this note (read-only). If they haven&apos;t signed up yet, ask them to register first, then share again.
+                  Share read-only access by registered Tether Notes account email.
                 </p>
                 <form
                   onSubmit={(event) => {
@@ -1086,33 +1086,34 @@ export function NoteEditor({
                     void addGrant();
                   }}
                 >
-                  <label className="sr-only" htmlFor="grant-email">Email</label>
-                  <input
-                    id="grant-email"
-                    type="email"
-                    autoFocus
-                    autoComplete="off"
-                    value={grantEmail}
-                    onChange={(event) => setGrantEmail(event.target.value)}
-                    placeholder="name@example.com"
-                  />
-                  {shareError ? <p className="form-error" role="alert">{shareError}</p> : null}
-                  {grantNotice ? <p className="form-message form-success" role="status">{grantNotice}</p> : null}
-                  <div className="pin-actions">
-                    <button className="secondary-button" type="button" onClick={() => setGrantsOpen(false)}>Close</button>
+                  <div className="members-invite-row">
+                    <label className="sr-only" htmlFor="grant-email">Email</label>
+                    <input
+                      id="grant-email"
+                      type="email"
+                      autoFocus
+                      autoComplete="off"
+                      value={grantEmail}
+                      onChange={(event) => setGrantEmail(event.target.value)}
+                      placeholder="name@example.com"
+                    />
                     <button className="primary-button" type="submit" disabled={grantBusy || !grantEmail.trim()}>
                       {grantBusy ? "Working…" : "Share"}
                     </button>
                   </div>
+                  {shareError ? <p className="form-error" role="alert">{shareError}</p> : null}
+                  {grantNotice ? <p className="form-message form-success" role="status">{grantNotice}</p> : null}
                 </form>
                 {grants.length > 0 ? (
                   <ul className="grant-list">
                     {grants.map((grant) => (
                       <li key={grant.granteeId}>
-                        <span>{grant.email}</span>
+                        <span className="grant-who">
+                          <span className="grant-email" title={grant.email}>{grant.email}</span>
+                        </span>
                         <button
                           type="button"
-                          className="danger-link"
+                          className="grant-remove"
                           disabled={grantBusy}
                           onClick={() => void removeGrant(grant.granteeId)}
                         >
@@ -1124,6 +1125,10 @@ export function NoteEditor({
                 ) : (
                   <p className="grant-empty">Not shared with anyone yet.</p>
                 )}
+                <div className="members-footer">
+                  <span />
+                  <button className="secondary-button" type="button" onClick={() => setGrantsOpen(false)}>Close</button>
+                </div>
               </div>
             </div>
           ) : null}

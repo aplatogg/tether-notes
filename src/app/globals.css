@@ -1554,8 +1554,8 @@ button:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  padding: 9px 11px;
+  gap: 12px;
+  padding: 10px 12px;
   font-size: 13px;
 }
 
@@ -1565,35 +1565,59 @@ button:disabled {
 
 .grant-who {
   display: flex;
-  align-items: baseline;
+  align-items: center;
+  flex: 1;
   gap: 8px;
   min-width: 0;
 }
 
 .grant-email {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13.5px;
   font-weight: 400;
-  overflow-wrap: anywhere;
+  color: var(--ink);
 }
 
 .grant-role {
   flex: 0 0 auto;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--sheet-border);
+  background: var(--surface-soft);
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 600;
+  font-size: 10.5px;
+  font-weight: 650;
   letter-spacing: 0.04em;
   text-transform: uppercase;
 }
 
+.grant-role.is-owner {
+  border-color: transparent;
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
 .grant-remove {
   flex: 0 0 auto;
-  padding: 2px 4px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 8px;
   border: 0;
-  border-radius: 5px;
+  border-radius: 6px;
   background: transparent;
   color: var(--muted);
   font-size: 12px;
   font-weight: 600;
   cursor: pointer;
+}
+
+.grant-remove svg {
+  width: 13px;
+  height: 13px;
 }
 
 .grant-remove:hover {
@@ -1605,6 +1629,49 @@ button:disabled {
   margin-top: 12px;
   font-size: 13px;
   opacity: 0.7;
+}
+
+.members-dialog {
+  width: min(480px, calc(100vw - 28px));
+}
+
+.members-invite-row {
+  display: flex;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.members-invite-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.members-invite-row .primary-button {
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+
+.members-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: 1px solid var(--rule);
+}
+
+.members-footer-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+@media (max-width: 400px) {
+  .members-invite-row {
+    flex-direction: column;
+  }
 }
 
 /* ---------- site owner manage users ---------- */

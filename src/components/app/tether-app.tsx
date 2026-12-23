@@ -2007,10 +2007,10 @@ async function handleDeleteForever() {
 
       {membersDialog ? (
         <div className="pin-backdrop" role="dialog" aria-modal="true" aria-label={`Members of ${membersDialog.name}`}>
-          <div className="pin-dialog">
+          <div className="pin-dialog members-dialog">
             <h2>{membersDialog.name}</h2>
             <p>
-              Members can read and edit every note in this workspace. Invite by registered Tether Notes account email — if the recipient hasn&apos;t signed up yet, ask them to create an account first, then invite them again.
+              Members can read and edit every note in this workspace. Invite by registered account email.
             </p>
             {membersDialog.role === "owner" ? (
               <form
@@ -2019,21 +2019,21 @@ async function handleDeleteForever() {
                   void handleInviteMember();
                 }}
               >
-                <label className="sr-only" htmlFor="invite-email">Email</label>
-                <input
-                  id="invite-email"
-                  type="email"
-                  autoComplete="off"
-                  placeholder="name@example.com"
-                  value={inviteEmail}
-                  onChange={(event) => setInviteEmail(event.target.value)}
-                />
-                {inviteNotice ? <p className="form-message form-success" role="status">{inviteNotice}</p> : null}
-                <div className="pin-actions">
+                <div className="members-invite-row">
+                  <label className="sr-only" htmlFor="invite-email">Email</label>
+                  <input
+                    id="invite-email"
+                    type="email"
+                    autoComplete="off"
+                    placeholder="name@example.com"
+                    value={inviteEmail}
+                    onChange={(event) => setInviteEmail(event.target.value)}
+                  />
                   <button className="primary-button" type="submit" disabled={membersBusy || !inviteEmail.trim()}>
                     {membersBusy ? "Working…" : "Invite"}
                   </button>
                 </div>
+                {inviteNotice ? <p className="form-message form-success" role="status">{inviteNotice}</p> : null}
               </form>
             ) : null}
             {members.length > 0 ? (
@@ -2041,8 +2041,8 @@ async function handleDeleteForever() {
                 {members.map((member) => (
                   <li key={member.userId}>
                     <span className="grant-who">
-                      <span className="grant-email">{member.email}</span>
-                      <span className="grant-role">{member.role}</span>
+                      <span className="grant-email" title={member.email}>{member.email}</span>
+                      <span className={member.role === "owner" ? "grant-role is-owner" : "grant-role"}>{member.role}</span>
                     </span>
                     {membersDialog.role === "owner" && member.role !== "owner" ? (
                       <button
@@ -2061,36 +2061,38 @@ async function handleDeleteForever() {
               <p className="grant-empty">No members yet.</p>
             )}
             {workspaceError ? <p className="form-error" role="alert">{workspaceError}</p> : null}
-            <div className="pin-actions">
-              {membersDialog.role === "owner" ? (
-                confirmDeleteWs ? (
-                  <>
+            <div className="members-footer">
+              <div className="members-footer-left">
+                {membersDialog.role === "owner" ? (
+                  confirmDeleteWs ? (
+                    <>
+                      <button
+                        type="button"
+                        className="danger-link"
+                        disabled={membersBusy}
+                        onClick={() => void handleDeleteWorkspace()}
+                      >
+                        {membersBusy ? "Deleting…" : "Confirm delete"}
+                      </button>
+                      <button type="button" className="secondary-button" onClick={() => setConfirmDeleteWs(false)}>
+                        Keep it
+                      </button>
+                    </>
+                  ) : (
                     <button
                       type="button"
                       className="danger-link"
-                      disabled={membersBusy}
-                      onClick={() => void handleDeleteWorkspace()}
+                      onClick={() => setConfirmDeleteWs(true)}
                     >
-                      {membersBusy ? "Deleting…" : "Confirm delete"}
+                      Delete workspace…
                     </button>
-                    <button type="button" className="secondary-button" onClick={() => setConfirmDeleteWs(false)}>
-                      Keep it
-                    </button>
-                  </>
+                  )
                 ) : (
-                  <button
-                    type="button"
-                    className="danger-link"
-                    onClick={() => setConfirmDeleteWs(true)}
-                  >
-                    Delete workspace…
+                  <button type="button" className="danger-link" disabled={membersBusy} onClick={() => void handleLeaveWorkspace()}>
+                    Leave workspace
                   </button>
-                )
-              ) : (
-                <button type="button" className="danger-link" disabled={membersBusy} onClick={() => void handleLeaveWorkspace()}>
-                  Leave workspace
-                </button>
-              )}
+                )}
+              </div>
               <button type="button" className="secondary-button" onClick={() => { setMembersDialog(null); setConfirmDeleteWs(false); }}>Close</button>
             </div>
             {confirmDeleteWs ? (
