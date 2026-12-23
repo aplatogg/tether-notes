@@ -24,6 +24,7 @@ function clearLegacyAuthTokens(): void {
 export interface CloudflareUser {
   id: string;
   email?: string;
+  is_site_owner?: boolean;
 }
 
 export interface CloudflareSession {
@@ -67,6 +68,9 @@ function readStoredSession(): StoredSessionRead {
         user: {
           id: parsed.user.id,
           email: typeof parsed.user.email === "string" ? parsed.user.email : undefined,
+          ...(typeof parsed.user.is_site_owner === "boolean"
+            ? { is_site_owner: parsed.user.is_site_owner }
+            : {}),
         },
       },
     };
@@ -153,13 +157,26 @@ export class CloudflareTetherClient {
       ? globalThis.setTimeout(() => controller.abort(), 5_000)
       : null;
     try {
-      await this.request<{ user: CloudflareUser }>(
+      const me = await this.request<{ user: CloudflareUser }>(
         "/api/auth/me",
         { method: "GET", signal: controller?.signal },
         true,
       );
-      if (this.getActiveSession()?.access_token === token) {
+      const current = this.getActiveSession();
+      if (current && current.access_token === token) {
         this.verifiedSessionToken = token;
+        if (
+          me?.user &&
+          typeof me.user.is_site_owner === "boolean" &&
+          me.user.is_site_owner !== current.user.is_site_owner
+        ) {
+          const updated: CloudflareSession = {
+            ...current,
+            user: { ...current.user, is_site_owner: me.user.is_site_owner },
+          };
+          this.setActiveSession(updated);
+          this.emitAuth("SIGNED_IN", updated);
+        }
       }
     } catch {
       // Transient network/timeout error: preserve local-first session; 401 is handled in request().
@@ -397,6 +414,81 @@ export class CloudflareTetherClient {
       } catch (err) {
         return {
           error: err instanceof Error ? err : new Error("Failed to change password."),
+        };
+      }
+    },
+
+    requestPasswordReset: async (
+      email: string,
+    ): Promise<{ message: string | null; error: Error | null }> => {
+      try {
+        const res = await this.request<{ ok: boolean; message?: string }>(
+          "/api/auth/forgot-password",
+          {
+            method: "POST",
+            body: JSON.stringify({ email }),
+          },
+          false,
+        );
+        return {
+          message:
+            res?.message ||
+            "If an account exists for that email, a password reset link has been sent.",
+          error: null,
+        };
+      } catch (err) {
+        return {
+          message: null,
+          error: err instanceof Error ? err : new Error("Failed to request password reset."),
+        };
+      }
+    },
+
+    resetPassword: async ({
+      token,
+      newPassword,
+    }: {
+      token: string;
+      newPassword: string;
+    }): Promise<{ error: Error | null }> => {
+      try {
+        await this.request<{ ok: boolean }>(
+          "/api/auth/reset-password",
+          {
+            method: "POST",
+            body: JSON.stringify({ token, newPassword }),
+          },
+          false,
+        );
+        return { error: null };
+      } catch (err) {
+        return {
+          error: err instanceof Error ? err : new Error("Failed to reset password."),
+        };
+      }
+    },
+
+    adminResetPassword: async ({
+      email,
+      newPassword,
+    }: {
+      email: string;
+      newPassword: string;
+    }): Promise<{ email: string | null; error: Error | null }> => {
+      try {
+        const res = await this.request<{ ok: boolean; email?: string }>(
+          "/api/admin/reset-password",
+          {
+            method: "POST",
+            body: JSON.stringify({ email, newPassword }),
+          },
+          true,
+        );
+        return { email: res?.email ?? email, error: null };
+      } catch (err) {
+        return {
+          email: null,
+          error: err instanceof Error ? err : new Error("Failed to reset user password."),
         };
       }
     },

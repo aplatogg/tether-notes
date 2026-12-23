@@ -22,6 +22,10 @@ interface MockEnv {
   DB: ReturnType<typeof createD1Mock>["db"];
   ATTACHMENTS_KV: ReturnType<typeof createKvMock>["kv"];
   ATTACH_SIGNING_KEY: string;
+  SITE_OWNER_IDS?: string;
+  RESEND_API_KEY?: string;
+  RESET_EMAIL_FROM?: string;
+  APP_ORIGIN?: string;
   queryCount: () => number;
   resetQueryCount: () => void;
   sqlite: DatabaseSync;
@@ -1095,5 +1099,243 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
     expect(ids).toContain(note1.id);
     expect(ids).toContain(note2.id);
     await db.delete();
+  });
+
+  it("Site owner: directly adds registered members without invite, supports multiple owners, rejects unregistered/foreign workspaces, and leaves normal users on invite flow", async () => {
+    const env = createWorkerEnv();
+    const owner1 = await signUpUser(env, "siteowner1@example.com");
+    const owner2 = await signUpUser(env, "siteowner2@example.com");
+    const regularUser = await signUpUser(env, "regular@example.com");
+    const memberUser = await signUpUser(env, "member@example.com");
+
+    const createWs = async (token: string, name: string) => {
+      const res = await callWorker(env, "/api/workspaces", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ name }),
+      });
+      expect(res.status).toBe(201);
+      return res.json.id as string;
+    };
+
+    const wsOwner1 = await createWs(owner1.access_token, "Owner1 WS");
+    const wsOwner2 = await createWs(owner2.access_token, "Owner2 WS");
+    const wsRegular = await createWs(regularUser.access_token, "Regular WS");
+
+    // 6. Empty SITE_OWNER_IDS -> all accounts use normal invite flow
+    env.SITE_OWNER_IDS = "";
+    const normalInvRes = await callWorker(env, `/api/workspaces/${wsOwner1}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(normalInvRes.status).toBe(200);
+    expect(normalInvRes.json.added).toBeUndefined();
+    const pendingBefore = env.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM workspace_invites WHERE workspace_id = ?")
+      .get(wsOwner1) as { cnt: number };
+    expect(pendingBefore.cnt).toBe(1);
+
+    // 1. Two IDs in SITE_OWNER_IDS -> both can add directly, 0 invites remaining
+    env.SITE_OWNER_IDS = ` ${owner1.user.id} , ${owner2.user.id} `;
+    const add1 = await callWorker(env, `/api/workspaces/${wsOwner1}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(add1.status).toBe(200);
+    expect(add1.json).toEqual({ ok: true, added: true });
+    const invLeft1 = env.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM workspace_invites WHERE workspace_id = ?")
+      .get(wsOwner1) as { cnt: number };
+    expect(invLeft1.cnt).toBe(0);
+
+    const add2 = await callWorker(env, `/api/workspaces/${wsOwner2}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner2.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(add2.status).toBe(200);
+    expect(add2.json).toEqual({ ok: true, added: true });
+
+    // 2. Unregistered email -> 404
+    const notFound = await callWorker(env, `/api/workspaces/${wsOwner1}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "nobody@example.com" }),
+    });
+    expect(notFound.status).toBe(404);
+
+    // 3. Adding same member twice -> still single membership row
+    const addDup = await callWorker(env, `/api/workspaces/${wsOwner1}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(addDup.status).toBe(200);
+    expect(addDup.json).toEqual({ ok: true, added: true });
+    const memberCount = env.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+      .get(wsOwner1, memberUser.user.id) as { cnt: number };
+    expect(memberCount.cnt).toBe(1);
+
+    // 4. Regular user -> still creates invite (does not add directly)
+    const regInv = await callWorker(env, `/api/workspaces/${wsRegular}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${regularUser.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(regInv.status).toBe(200);
+    expect(regInv.json).toEqual({ ok: true });
+    const regMemberCount = env.sqlite
+      .prepare("SELECT COUNT(*) AS cnt FROM workspace_members WHERE workspace_id = ? AND user_id = ?")
+      .get(wsRegular, memberUser.user.id) as { cnt: number };
+    expect(regMemberCount.cnt).toBe(0);
+
+    // 5. Site owner on another user's workspace -> 403
+    const foreignRes = await callWorker(env, `/api/workspaces/${wsRegular}/invites`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: memberUser.user.email }),
+    });
+    expect(foreignRes.status).toBe(403);
+  });
+
+  it("Password reset: self-service forgot/reset via Resend + Site Owner instant reset + is_site_owner flag", async () => {
+    const env = createWorkerEnv();
+    const owner = await signUpUser(env, "pw-owner@example.com", "OwnerPass1!");
+    const target = await signUpUser(env, "pw-target@example.com", "InitialPass1!");
+    env.SITE_OWNER_IDS = owner.user.id;
+
+    // 1. is_site_owner flag on /api/auth/me
+    const ownerMe = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${owner.access_token}` },
+    });
+    expect((ownerMe.json.user as { is_site_owner?: boolean }).is_site_owner).toBe(true);
+
+    const targetMe = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${target.access_token}` },
+    });
+    expect((targetMe.json.user as { is_site_owner?: boolean }).is_site_owner).toBe(false);
+
+    // 2. Self-service forgot-password without RESEND_API_KEY -> 503
+    const noResend = await callWorker(env, "/api/auth/forgot-password", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: target.user.email }),
+    });
+    expect(noResend.status).toBe(503);
+
+    // 3. Self-service forgot-password with RESEND_API_KEY + mocked Resend
+    env.RESEND_API_KEY = "re_test_123456";
+    const sentEmails: Array<{ to: string[]; text: string }> = [];
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr === "https://api.resend.com/emails") {
+        const body = JSON.parse(String(init?.body || "{}")) as { to: string[]; text: string };
+        sentEmails.push(body);
+        return new Response(JSON.stringify({ id: "email_1" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      // Unknown email -> 200, 0 emails sent
+      const unknownForgot = await callWorker(env, "/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "nobody@example.com" }),
+      });
+      expect(unknownForgot.status).toBe(200);
+      expect(sentEmails).toHaveLength(0);
+
+      // Registered email -> 200, 1 email sent with ?reset=<token>
+      const okForgot = await callWorker(env, "/api/auth/forgot-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target.user.email }),
+      });
+      expect(okForgot.status).toBe(200);
+      expect(sentEmails).toHaveLength(1);
+      const tokenMatch = sentEmails[0]!.text.match(/\?reset=([a-f0-9]{48})/);
+      expect(tokenMatch?.[1]).toBeDefined();
+      const rawToken = tokenMatch![1]!;
+
+      // Token stored hashed in D1 (raw token must NOT appear)
+      const storedRows = env.sqlite
+        .prepare("SELECT token_hash, used_at FROM password_resets WHERE user_id = ?")
+        .all(target.user.id) as Array<{ token_hash: string; used_at: string | null }>;
+      expect(storedRows).toHaveLength(1);
+      expect(storedRows[0]!.token_hash).not.toBe(rawToken);
+
+      // Reset password using rawToken -> 200, revokes old session, new password signs in
+      const resetRes = await callWorker(env, "/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: rawToken, newPassword: "ResetUserPass2!" }),
+      });
+      expect(resetRes.status).toBe(200);
+
+      const revokedMe = await callWorker(env, "/api/auth/me", {
+        headers: { Authorization: `Bearer ${target.access_token}` },
+      });
+      expect(revokedMe.status).toBe(401);
+
+      // Reusing same token -> 400
+      const reuseRes = await callWorker(env, "/api/auth/reset-password", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token: rawToken, newPassword: "AnotherPass3!" }),
+      });
+      expect(reuseRes.status).toBe(400);
+
+      const loginNew = await callWorker(env, "/api/auth/signin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target.user.email, password: "ResetUserPass2!" }),
+      });
+      expect(loginNew.status).toBe(200);
+      const targetToken2 = (loginNew.json.session as { access_token: string }).access_token;
+
+      // 4. Site Owner instant reset (/api/admin/reset-password)
+      const nonOwnerRes = await callWorker(env, "/api/admin/reset-password", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${targetToken2}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: owner.user.email, newPassword: "HackedPass9!" }),
+      });
+      expect(nonOwnerRes.status).toBe(403);
+
+      const missingUserRes = await callWorker(env, "/api/admin/reset-password", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: "missing@example.com", newPassword: "AdminSetPass9!" }),
+      });
+      expect(missingUserRes.status).toBe(404);
+
+      const adminResetOk = await callWorker(env, "/api/admin/reset-password", {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target.user.email, newPassword: "AdminSetPass9!" }),
+      });
+      expect(adminResetOk.status).toBe(200);
+
+      const revoked2 = await callWorker(env, "/api/auth/me", {
+        headers: { Authorization: `Bearer ${targetToken2}` },
+      });
+      expect(revoked2.status).toBe(401);
+
+      const loginAdminSet = await callWorker(env, "/api/auth/signin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ email: target.user.email, password: "AdminSetPass9!" }),
+      });
+      expect(loginAdminSet.status).toBe(200);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

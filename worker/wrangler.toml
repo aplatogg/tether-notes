@@ -4,6 +4,14 @@ compatibility_date = "2026-01-01"
 
 # Required Worker secret (set via `npx wrangler secret put ATTACH_SIGNING_KEY`):
 # ATTACH_SIGNING_KEY
+#
+# Optional Worker secret (comma-separated account IDs, set via `npx wrangler secret put SITE_OWNER_IDS`):
+# SITE_OWNER_IDS
+#
+# Optional Worker secrets for self-service email password reset (Resend):
+# RESEND_API_KEY
+# RESET_EMAIL_FROM (optional, defaults to "Tether Notes <noreply@tethernotes.me>")
+# APP_ORIGIN (optional, defaults to "https://tethernotes.me")
 
 [observability]
 enabled = true

@@ -192,6 +192,7 @@ function SyncIndicator({ state, onRetry }: SyncIndicatorProps) {
 interface WorkspaceProps {
   userId: string | null;
   email: string | null;
+  isSiteOwner?: boolean;
   adapter: SyncAdapter | null;
   client: CloudflareTetherClient | null;
   onSignOut?: () => Promise<void>;
@@ -203,6 +204,7 @@ interface WorkspaceProps {
 function NotesWorkspace({
   userId,
   email,
+  isSiteOwner = false,
   adapter,
   client,
   onSignOut,
@@ -305,6 +307,13 @@ function NotesWorkspace({
   const [deleteAcctConfirm, setDeleteAcctConfirm] = useState("");
   const [deleteAcctPw, setDeleteAcctPw] = useState("");
   const [deleteAcctError, setDeleteAcctError] = useState<string | null>(null);
+  const [adminResetOpen, setAdminResetOpen] = useState(false);
+  const [adminResetEmail, setAdminResetEmail] = useState("");
+  const [adminResetPw, setAdminResetPw] = useState("");
+  const [adminResetConfirm, setAdminResetConfirm] = useState("");
+  const [adminResetError, setAdminResetError] = useState<string | null>(null);
+  const [adminResetSuccess, setAdminResetSuccess] = useState<string | null>(null);
+  const [adminResetBusy, setAdminResetBusy] = useState(false);
   const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -1105,11 +1114,13 @@ async function handleDeleteForever() {
     setWorkspaceError(null);
     setInviteNotice(null);
     try {
-      await inviteWorkspaceMember(client, membersDialog.id, targetEmail);
+      const { added } = await inviteWorkspaceMember(client, membersDialog.id, targetEmail);
       setMembers(await listWorkspaceMembers(client, membersDialog.id));
       setInviteEmail("");
       setInviteNotice(
-        `Invite processed for ${targetEmail}. If they haven't registered on Tether Notes yet, no invite is saved — ask them to sign up first, then invite them again.`,
+        added
+          ? `${targetEmail} was added to this workspace.`
+          : `Invite processed for ${targetEmail}. If they haven't registered on Tether Notes yet, no invite is saved — ask them to sign up first, then invite them again.`,
       );
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
@@ -1445,6 +1456,10 @@ async function handleDeleteForever() {
         setDeleteAcctOpen(false);
         return;
       }
+      if (adminResetOpen && !adminResetBusy) {
+        setAdminResetOpen(false);
+        return;
+      }
       if (paletteOpen || accountOpen || membersDialog || wsMenu) {
         setPaletteOpen(false);
         setAccountOpen(false);
@@ -1584,6 +1599,45 @@ async function handleDeleteForever() {
       setChangePwSuccess("Password updated. All other sessions have been signed out.");
     } finally {
       setChangePwBusy(false);
+    }
+  }
+
+  async function handleAdminResetSubmit() {
+    if (!client || adminResetBusy) return;
+    setAdminResetError(null);
+    setAdminResetSuccess(null);
+    const targetEmail = adminResetEmail.trim().toLowerCase();
+    if (!targetEmail) {
+      setAdminResetError("Enter the user's account email.");
+      return;
+    }
+    if (adminResetPw.length < 8) {
+      setAdminResetError("Use at least 8 characters for the new password.");
+      return;
+    }
+    if (adminResetPw.length > 128) {
+      setAdminResetError("Password cannot exceed 128 characters.");
+      return;
+    }
+    if (adminResetPw !== adminResetConfirm) {
+      setAdminResetError("Passwords do not match.");
+      return;
+    }
+    setAdminResetBusy(true);
+    try {
+      const { email: resetEmail, error } = await client.auth.adminResetPassword({
+        email: targetEmail,
+        newPassword: adminResetPw,
+      });
+      if (error) {
+        setAdminResetError(error.message);
+        return;
+      }
+      setAdminResetPw("");
+      setAdminResetConfirm("");
+      setAdminResetSuccess(`Password updated for ${resetEmail ?? targetEmail}. All their active sessions were signed out.`);
+    } finally {
+      setAdminResetBusy(false);
     }
   }
 
@@ -2206,20 +2260,38 @@ async function handleDeleteForever() {
                 {onSignOut ? (
                   <>
                     {client && userId ? (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountOpen(false);
-                          setCurrentPw("");
-                          setNewPw("");
-                          setConfirmPw("");
-                          setChangePwError(null);
-                          setChangePwSuccess(null);
-                          setChangePwOpen(true);
-                        }}
-                      >
-                        <Lock aria-hidden="true" /> Change password…
-                      </button>
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccountOpen(false);
+                            setCurrentPw("");
+                            setNewPw("");
+                            setConfirmPw("");
+                            setChangePwError(null);
+                            setChangePwSuccess(null);
+                            setChangePwOpen(true);
+                          }}
+                        >
+                          <Lock aria-hidden="true" /> Change password…
+                        </button>
+                        {isSiteOwner ? (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setAccountOpen(false);
+                              setAdminResetEmail("");
+                              setAdminResetPw("");
+                              setAdminResetConfirm("");
+                              setAdminResetError(null);
+                              setAdminResetSuccess(null);
+                              setAdminResetOpen(true);
+                            }}
+                          >
+                            <UserRound aria-hidden="true" /> Reset user password…
+                          </button>
+                        ) : null}
+                      </>
                     ) : null}
                     <button
                       type="button"
@@ -2508,6 +2580,73 @@ async function handleDeleteForever() {
           </form>
         </div>
       ) : null}
+
+      {adminResetOpen ? (
+        <div
+          className="pin-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reset user password"
+        >
+          <form
+            className="pin-dialog"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleAdminResetSubmit();
+            }}
+          >
+            <h2>Reset user password</h2>
+            <p>Set a new password for any registered account and sign out its existing sessions.</p>
+            <label className="sr-only" htmlFor="admin-reset-email">Account email</label>
+            <input
+              id="admin-reset-email"
+              type="email"
+              autoFocus
+              autoComplete="off"
+              placeholder="name@example.com"
+              value={adminResetEmail}
+              onChange={(event) => setAdminResetEmail(event.target.value)}
+            />
+            <label className="sr-only" htmlFor="admin-reset-pw">New password</label>
+            <input
+              id="admin-reset-pw"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              placeholder="New password (min 8 characters)"
+              value={adminResetPw}
+              onChange={(event) => setAdminResetPw(event.target.value)}
+            />
+            <label className="sr-only" htmlFor="admin-reset-confirm">Confirm new password</label>
+            <input
+              id="admin-reset-confirm"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              placeholder="Confirm new password"
+              value={adminResetConfirm}
+              onChange={(event) => setAdminResetConfirm(event.target.value)}
+            />
+            {adminResetError ? <p className="form-error" role="alert">{adminResetError}</p> : null}
+            {adminResetSuccess ? (
+              <p className="form-message form-success" role="status">{adminResetSuccess}</p>
+            ) : null}
+            <div className="pin-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={adminResetBusy}
+                onClick={() => setAdminResetOpen(false)}
+              >
+                Close
+              </button>
+              <button type="submit" className="primary-button" disabled={adminResetBusy}>
+                {adminResetBusy ? "Resetting…" : "Reset password"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </main>
   );
 }
@@ -2656,6 +2795,7 @@ function CloudWorkspace({
       key={session.user.id}
       userId={session.user.id}
       email={session.user.email ?? null}
+      isSiteOwner={Boolean(session.user.is_site_owner)}
       adapter={adapter}
       client={client}
       onSignOut={async () => {

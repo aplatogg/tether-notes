@@ -365,6 +365,14 @@ async function getWorkspaceRole(env, workspaceId, userId) {
   return row ? row.role : null;
 }
 
+function isSiteOwner(env, userId) {
+  return String(env.SITE_OWNER_IDS || "")
+    .split(",")
+    .map((id) => id.trim())
+    .filter(Boolean)
+    .includes(userId);
+}
+
 async function canReadNote(env, noteId, userId) {
   const note = await env.DB.prepare(
     "SELECT id, user_id, workspace_id, lock_hash, deleted_at FROM notes WHERE id = ?",
@@ -690,7 +698,11 @@ export default {
         }
 
         const accessToken = await createSession(env, id);
-        return json(request, { session: { access_token: accessToken, user: { id, email } } }, 201);
+        return json(
+          request,
+          { session: { access_token: accessToken, user: { id, email, is_site_owner: isSiteOwner(env, id) } } },
+          201,
+        );
       }
 
       if (request.method === "POST" && path === "/api/auth/signin") {
@@ -738,7 +750,157 @@ export default {
         }
 
         const accessToken = await createSession(env, user.id);
-        return json(request, { session: { access_token: accessToken, user: { id: user.id, email: user.email } } });
+        return json(request, {
+          session: {
+            access_token: accessToken,
+            user: { id: user.id, email: user.email, is_site_owner: isSiteOwner(env, user.id) },
+          },
+        });
+      }
+
+      if (request.method === "POST" && path === "/api/auth/forgot-password") {
+        const ip = getClientIp(request);
+        const ipRl = await checkD1RateLimit(env, "forgot-ip", ip, 10, 900);
+        if (!ipRl.allowed) {
+          return rateLimitJson(request, "Too many reset requests. Please try again later.", ipRl.retryAfter);
+        }
+        const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const resendKey = String(env.RESEND_API_KEY || "").trim();
+        if (!resendKey) {
+          return errorJson(
+            request,
+            "Email password reset is not configured yet. Ask the site owner to reset your password.",
+            503,
+          );
+        }
+        const email = String(parsed.data?.email || "").trim().toLowerCase();
+        if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+          return errorJson(request, "Valid email is required.", 400);
+        }
+        const emailHash = await sha256Hex(email);
+        const emailRl = await checkD1RateLimit(env, "forgot-email", emailHash, 3, 900);
+        if (!emailRl.allowed) {
+          return rateLimitJson(request, "Too many reset requests. Please try again later.", emailRl.retryAfter);
+        }
+
+        const user = await env.DB.prepare("SELECT id, email FROM users WHERE email = ?")
+          .bind(email)
+          .first();
+        if (user) {
+          const rawToken = toHex(crypto.getRandomValues(new Uint8Array(24)));
+          const tokenHash = await sha256Hex(rawToken);
+          const now = new Date();
+          const nowIso = now.toISOString();
+          const expiresAt = new Date(now.getTime() + 15 * 60 * 1000).toISOString();
+          await env.DB.batch([
+            env.DB.prepare(
+              "DELETE FROM password_resets WHERE expires_at <= ? OR (user_id = ? AND used_at IS NULL)",
+            ).bind(nowIso, user.id),
+            env.DB.prepare(
+              "INSERT INTO password_resets (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+            ).bind(tokenHash, user.id, expiresAt, nowIso),
+          ]);
+
+          const appOrigin = String(env.APP_ORIGIN || "https://tethernotes.me").trim().replace(/\/+$/u, "");
+          const fromAddr = String(env.RESET_EMAIL_FROM || "Tether Notes <noreply@tethernotes.me>").trim();
+          const resetUrl = `${appOrigin}/?reset=${rawToken}`;
+          const emailRes = await fetch("https://api.resend.com/emails", {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${resendKey}`,
+              "Content-Type": "application/json",
+            },
+            body: JSON.stringify({
+              from: fromAddr,
+              to: [user.email],
+              subject: "Reset your Tether Notes password",
+              text: [
+                "A password reset was requested for your Tether Notes account.",
+                "",
+                `Open this link to set a new password (expires in 15 minutes):`,
+                resetUrl,
+                "",
+                `Or paste this reset code in the app (Desktop / Mobile):`,
+                rawToken,
+                "",
+                "If you did not request this, you can ignore this email.",
+              ].join("\n"),
+            }),
+          });
+          if (!emailRes.ok) {
+            await env.DB.prepare("DELETE FROM password_resets WHERE token_hash = ?")
+              .bind(tokenHash)
+              .run()
+              .catch(() => {});
+            return errorJson(request, "Failed to send password reset email. Please try again later.", 502);
+          }
+        }
+        return json(request, {
+          ok: true,
+          message: "If an account exists for that email, a password reset link has been sent.",
+        });
+      }
+
+      if (request.method === "POST" && path === "/api/auth/reset-password") {
+        const ip = getClientIp(request);
+        const ipRl = await checkD1RateLimit(env, "reset-ip", ip, 15, 900);
+        if (!ipRl.allowed) {
+          return rateLimitJson(request, "Too many reset attempts. Please try again later.", ipRl.retryAfter);
+        }
+        const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const token = String(parsed.data?.token || "").trim();
+        const newPassword =
+          typeof parsed.data?.newPassword === "string" ? parsed.data.newPassword : "";
+        if (!HEX_TOKEN_RE.test(token) || token.length < 32 || token.length > 128) {
+          return errorJson(request, "This reset link or code is invalid.", 400);
+        }
+        if (newPassword.length < 8) {
+          return errorJson(request, "Use at least 8 characters for your new password.", 400);
+        }
+        if (newPassword.length > 128) {
+          return errorJson(request, "Password cannot exceed 128 characters.", 400);
+        }
+
+        const tokenHash = await sha256Hex(token);
+        const nowIso = new Date().toISOString();
+        const resetRow = await env.DB.prepare(
+          "SELECT user_id, expires_at, used_at FROM password_resets WHERE token_hash = ?",
+        )
+          .bind(tokenHash)
+          .first();
+        if (!resetRow || resetRow.used_at !== null || Date.parse(resetRow.expires_at) <= Date.now()) {
+          return errorJson(request, "This reset link or code is invalid or has expired.", 400);
+        }
+
+        const claim = await env.DB.prepare(
+          "UPDATE password_resets SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+        )
+          .bind(nowIso, tokenHash, nowIso)
+          .run();
+        if (Number(claim?.meta?.changes ?? 0) !== 1) {
+          return errorJson(request, "This reset link or code is invalid or has expired.", 400);
+        }
+
+        const newHash = await hashPassword(newPassword);
+        await env.DB.batch([
+          env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(
+            newHash,
+            resetRow.user_id,
+          ),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(resetRow.user_id),
+          env.DB.prepare("DELETE FROM password_resets WHERE user_id = ? AND used_at IS NULL").bind(
+            resetRow.user_id,
+          ),
+        ]);
+        return json(request, { ok: true });
       }
 
       const auth = await authenticate(request, env);
@@ -772,7 +934,9 @@ export default {
       if (!auth) return errorJson(request, "Authentication required", 401);
 
       if (request.method === "GET" && path === "/api/auth/me") {
-        return json(request, { user: auth.user });
+        return json(request, {
+          user: { ...auth.user, is_site_owner: isSiteOwner(env, auth.user.id) },
+        });
       }
 
       if (request.method === "POST" && path === "/api/auth/change-password") {
@@ -828,8 +992,51 @@ export default {
         ]);
         return json(request, {
           ok: true,
-          session: { access_token: rawToken, user: { id: userRow.id, email: userRow.email } },
+          session: {
+            access_token: rawToken,
+            user: { id: userRow.id, email: userRow.email, is_site_owner: isSiteOwner(env, userRow.id) },
+          },
         });
+      }
+
+      if (request.method === "POST" && path === "/api/admin/reset-password") {
+        if (!isSiteOwner(env, auth.user.id)) {
+          return errorJson(request, "Forbidden", 403);
+        }
+        const adminRl = await checkD1RateLimit(env, "admin-reset-pw", auth.user.id, 60, 3600);
+        if (!adminRl.allowed) {
+          return rateLimitJson(request, "Too many reset requests. Please wait.", adminRl.retryAfter);
+        }
+        const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const email = String(parsed.data?.email || "").trim().toLowerCase();
+        const newPassword =
+          typeof parsed.data?.newPassword === "string" ? parsed.data.newPassword : "";
+        if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+          return errorJson(request, "Valid email is required.", 400);
+        }
+        if (newPassword.length < 8) {
+          return errorJson(request, "Use at least 8 characters for the new password.", 400);
+        }
+        if (newPassword.length > 128) {
+          return errorJson(request, "Password cannot exceed 128 characters.", 400);
+        }
+        const target = await env.DB.prepare("SELECT id, email FROM users WHERE email = ?")
+          .bind(email)
+          .first();
+        if (!target) {
+          return errorJson(request, "No account is registered with that email.", 404);
+        }
+        const newHash = await hashPassword(newPassword);
+        await env.DB.batch([
+          env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, target.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(target.id),
+          env.DB.prepare("DELETE FROM password_resets WHERE user_id = ?").bind(target.id),
+        ]);
+        return json(request, { ok: true, email: target.email });
       }
 
       if (request.method === "DELETE" && path === "/api/auth/account") {
@@ -1912,7 +2119,8 @@ export default {
         if (!UUID_RE.test(wsId)) return errorJson(request, "Invalid workspace ID", 400);
         const role = await getWorkspaceRole(env, wsId, auth.user.id);
         if (role !== "owner") return errorJson(request, "Only the workspace owner can invite members", 403);
-        const invRl = await checkD1RateLimit(env, "ws-invite", auth.user.id, 30, 3600);
+        const siteOwner = isSiteOwner(env, auth.user.id);
+        const invRl = await checkD1RateLimit(env, "ws-invite", auth.user.id, siteOwner ? 500 : 30, 3600);
         if (!invRl.allowed) {
           return rateLimitJson(request, "Too many invites sent recently.", invRl.retryAfter);
         }
@@ -1929,6 +2137,22 @@ export default {
         const targetUser = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
           .bind(email)
           .first();
+        if (siteOwner) {
+          if (!targetUser) {
+            return errorJson(request, "No account is registered with that email.", 404);
+          }
+          await env.DB.batch([
+            env.DB.prepare(
+              `INSERT OR IGNORE INTO workspace_members (workspace_id, user_id, role, created_at)
+               VALUES (?, ?, 'member', ?)`,
+            ).bind(wsId, targetUser.id, new Date().toISOString()),
+            env.DB.prepare("DELETE FROM workspace_invites WHERE workspace_id = ? AND email = ?").bind(
+              wsId,
+              email,
+            ),
+          ]);
+          return json(request, { ok: true, added: true });
+        }
         if (targetUser && !(await isWorkspaceMember(env, wsId, targetUser.id))) {
           await env.DB.prepare(
             `INSERT OR IGNORE INTO workspace_invites (workspace_id, email, inviter_id, created_at)

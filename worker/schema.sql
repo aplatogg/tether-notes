@@ -110,3 +110,13 @@ CREATE INDEX IF NOT EXISTS idx_workspace_invites_email ON workspace_invites(emai
 CREATE INDEX IF NOT EXISTS idx_note_shares_note ON note_shares(note_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_note_shares_active_note ON note_shares(note_id) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at);
+
+CREATE TABLE IF NOT EXISTS password_resets (
+  token_hash TEXT PRIMARY KEY,
+  user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  expires_at TEXT NOT NULL,
+  used_at TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_password_resets_user ON password_resets(user_id);
+CREATE INDEX IF NOT EXISTS idx_password_resets_expires ON password_resets(expires_at);

@@ -141,11 +141,15 @@ export async function inviteWorkspaceMember(
   client: CloudflareTetherClient,
   workspaceId: string,
   email: string,
-): Promise<void> {
-  await client.request(`/api/workspaces/${encodeURIComponent(workspaceId)}/invites`, {
-    method: "POST",
-    body: JSON.stringify({ email }),
-  });
+): Promise<{ added: boolean }> {
+  const res = await client.request<{ ok?: boolean; added?: boolean }>(
+    `/api/workspaces/${encodeURIComponent(workspaceId)}/invites`,
+    {
+      method: "POST",
+      body: JSON.stringify({ email }),
+    },
+  );
+  return { added: res?.added === true };
 }
 
 export async function removeWorkspaceMember(
