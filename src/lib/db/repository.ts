@@ -232,10 +232,19 @@ export class NotesRepository {
         const existingMutation = await this.database.outbox.get(input.id);
         const baseUpdatedAt =
           existingMutation !== undefined
-            ? (existingMutation.baseUpdatedAt ?? null)
+            ? existingMutation.baseUpdatedAt
             : existingNote && existingNote.syncStatus === "synced"
               ? existingNote.updatedAt
               : null;
+        const priorOperationIds =
+          existingMutation !== undefined
+            ? Array.from(
+                new Set([
+                  ...(existingMutation.priorOperationIds ?? []),
+                  existingMutation.operationId,
+                ]),
+              ).slice(-10)
+            : [];
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
         const saved = parseNote({
           ...withoutSyncError(input),
@@ -252,7 +261,8 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "upsert",
           payload: saved,
-          baseUpdatedAt,
+          ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+          ...(priorOperationIds.length > 0 ? { priorOperationIds } : {}),
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -283,10 +293,19 @@ export class NotesRepository {
         const existingMutation = await this.database.outbox.get(input.id);
         const baseUpdatedAt =
           existingMutation !== undefined
-            ? (existingMutation.baseUpdatedAt ?? null)
+            ? existingMutation.baseUpdatedAt
             : existingNote && existingNote.syncStatus === "synced"
               ? existingNote.updatedAt
               : null;
+        const priorOperationIds =
+          existingMutation !== undefined
+            ? Array.from(
+                new Set([
+                  ...(existingMutation.priorOperationIds ?? []),
+                  existingMutation.operationId,
+                ]),
+              ).slice(-10)
+            : [];
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
         const saved = parseNote({
           ...withoutSyncError(input),
@@ -303,7 +322,8 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: saved.deletedAt ? "delete" : "upsert",
           payload: saved,
-          baseUpdatedAt,
+          ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+          ...(priorOperationIds.length > 0 ? { priorOperationIds } : {}),
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -337,10 +357,23 @@ export class NotesRepository {
         const existingMutation = await this.database.outbox.get(id);
         const baseUpdatedAt =
           existingMutation !== undefined
-            ? (existingMutation.baseUpdatedAt ?? null)
+            ? existingMutation.baseUpdatedAt
             : existingNote.syncStatus === "synced"
               ? existingNote.updatedAt
               : null;
+        const priorOperationIds =
+          existingMutation !== undefined
+            ? Array.from(
+                new Set([
+                  ...(existingMutation.priorOperationIds ?? []),
+                  existingMutation.operationId,
+                ]),
+              ).slice(-10)
+            : [];
+        const isPureDelete =
+          existingMutation === undefined
+            ? existingNote.syncStatus === "synced"
+            : existingMutation.contentModified === false;
         const base = withoutSyncError(parseNote(fromStoredNote(existingNote)));
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote.updatedAt);
         const saved = parseNote({
@@ -357,7 +390,9 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "delete",
           payload: saved,
-          baseUpdatedAt,
+          ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+          ...(priorOperationIds.length > 0 ? { priorOperationIds } : {}),
+          ...(isPureDelete ? { contentModified: false } : {}),
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -552,10 +587,19 @@ export class NotesRepository {
         const existingMutation = await this.database.outbox.get(id);
         const baseUpdatedAt =
           existingMutation !== undefined
-            ? (existingMutation.baseUpdatedAt ?? null)
+            ? existingMutation.baseUpdatedAt
             : existing.syncStatus === "synced"
               ? existing.updatedAt
               : null;
+        const priorOperationIds =
+          existingMutation !== undefined
+            ? Array.from(
+                new Set([
+                  ...(existingMutation.priorOperationIds ?? []),
+                  existingMutation.operationId,
+                ]),
+              ).slice(-10)
+            : [];
         const base = withoutSyncError(parseNote(fromStoredNote(existing)));
         const nextUpdatedAt = advanceIfBehind(timestamp, existing.updatedAt);
         const restored = parseNote({
@@ -572,7 +616,8 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (restored.sharedFor ?? restored.userId),
           kind: "upsert",
           payload: restored,
-          baseUpdatedAt,
+          ...(baseUpdatedAt !== undefined ? { baseUpdatedAt } : {}),
+          ...(priorOperationIds.length > 0 ? { priorOperationIds } : {}),
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -661,7 +706,16 @@ export class NotesRepository {
       this.database.outbox,
       async () => {
         const mutation = await this.database.outbox.get(id);
-        if (!mutation || mutation.operationId !== expectedOperationId) {
+        if (!mutation) {
+          return "skipped";
+        }
+        if (mutation.operationId !== expectedOperationId) {
+          if (parsedServer) {
+            await this.database.outbox.put({
+              ...mutation,
+              baseUpdatedAt: parsedServer.updatedAt,
+            });
+          }
           return "skipped";
         }
 
@@ -737,7 +791,10 @@ export class NotesRepository {
           return { outcome: "identical" };
         }
 
-        if (mutation.kind === "delete" && sameNoteBodyMetadata(mutation.payload, parsedServer)) {
+        if (
+          mutation.kind === "delete" &&
+          (mutation.contentModified === false || sameNoteBodyMetadata(mutation.payload, parsedServer))
+        ) {
           return { outcome: "identical" };
         }
 

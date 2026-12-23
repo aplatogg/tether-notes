@@ -626,7 +626,25 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       headers: { Authorization: `Bearer ${s1.access_token}`, "Content-Type": "application/json" },
       body: JSON.stringify({ currentPassword: "WrongPassword!", newPassword: "NewPassword1!" }),
     });
-    expect(wrongRes.status).toBe(401);
+    expect(wrongRes.status).toBe(403);
+
+    const wrongDelRes = await callWorker(env, "/api/auth/account", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${s1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "WrongPassword!" }),
+    });
+    expect(wrongDelRes.status).toBe(403);
+
+    // Client auth.changePassword with wrong password must NOT sign out the active session
+    const client = createWorkerBackedClient(env);
+    await client.auth.signInWithPassword({ email: "pwuser@example.com", password: "OldPassword1!" });
+    const clientWrong = await client.auth.changePassword({
+      currentPassword: "WrongPassword!",
+      newPassword: "NewPassword1!",
+    });
+    expect(clientWrong.error).not.toBeNull();
+    const stillSignedIn = await client.auth.getSession();
+    expect(stillSignedIn.data.session?.user.email).toBe("pwuser@example.com");
 
     const shortRes = await callWorker(env, "/api/auth/change-password", {
       method: "POST",
@@ -670,5 +688,170 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       body: JSON.stringify({ email: "pwuser@example.com", password: "NewPassword1!" }),
     });
     expect(newLogin.status).toBe(200);
+  });
+
+  it("Regressions #1, #3, #4: in-flight typing creates 0 false conflicts, dropped PUT response recovers via last_op_id, and pure delete yields to server edit", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "inflight@example.com");
+    const t0 = "2026-12-20T14:00:00.000Z";
+
+    // Seed an existing synced note
+    const existingId = crypto.randomUUID();
+    const seeded: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Existing", body: "<p>v0</p>" }),
+      id: existingId,
+      createdAt: t0,
+      updatedAt: t0,
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${existingId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(seeded, null)),
+    });
+
+    // Wrap fetch to simulate 1) delayed in-flight PUT, 2) dropped response after server applied
+    let delayFirstPut = false;
+    let releaseFirstPut!: () => void;
+    let firstPutEntered!: () => void;
+    let dropNextPutResponse = false;
+
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (input, init) => {
+      const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      if (urlStr.startsWith("https://api.tether.test")) {
+        const req = new Request(urlStr, init);
+        const method = req.method;
+        if (method === "PUT" && delayFirstPut) {
+          delayFirstPut = false;
+          firstPutEntered();
+          await new Promise<void>((resolve) => {
+            releaseFirstPut = resolve;
+          });
+          return worker.fetch(req, env);
+        }
+        if (method === "PUT" && dropNextPutResponse) {
+          dropNextPutResponse = false;
+          await worker.fetch(req, env); // server applied it, but network drops response
+          throw new Error("Simulated network drop after server write");
+        }
+        return worker.fetch(req, env);
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    const client = new CloudflareTetherClient("https://api.tether.test");
+    await client.auth.signInWithPassword({ email: "inflight@example.com", password: "Password123!" });
+    const adapter = createCloudflareSyncAdapter(client);
+    const db = createNotesDatabase(`regression-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    let clockMs = Date.parse("2026-12-20T14:01:00.000Z");
+    const repo = new NotesRepository(db, { now: () => new Date((clockMs += 1000)).toISOString() });
+    await repo.applyRemoteUpsert(seeded);
+    const engine = new SyncEngine(repo, adapter, u1.user.id, {
+      pollIntervalMs: 0,
+      maxAttempts: 1,
+      sleep: async () => undefined,
+    });
+
+    // #1a: Existing note edited twice while first PUT is in flight
+    delayFirstPut = true;
+    const putEnteredPromise = new Promise<void>((resolve) => {
+      firstPutEntered = resolve;
+    });
+    await repo.localUpsert({ ...seeded, body: "<p>v1</p>" }, u1.user.id);
+    const push1 = engine.push();
+    await putEnteredPromise;
+    await repo.localUpsert({ ...seeded, body: "<p>v2</p>" }, u1.user.id);
+    await repo.localUpsert({ ...seeded, body: "<p>v3</p>" }, u1.user.id);
+    const push2 = engine.push();
+    releaseFirstPut();
+    await Promise.all([push1, push2]);
+
+    const afterExisting = await repo.list(u1.user.id);
+    expect(afterExisting.filter((n) => n.title.includes("(Conflict copy)"))).toHaveLength(0);
+    expect(afterExisting.find((n) => n.id === existingId)?.body).toBe("<p>v3</p>");
+    expect(afterExisting.find((n) => n.id === existingId)?.syncStatus).toBe("synced");
+
+    // #1b: Brand-new note (baseUpdatedAt: null) edited while first PUT is in flight
+    const newId = crypto.randomUUID();
+    const brandNew: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Brand New", body: "<p>new v1</p>" }),
+      id: newId,
+      createdAt: "2026-12-20T14:02:00.000Z",
+      updatedAt: "2026-12-20T14:02:00.000Z",
+    };
+    delayFirstPut = true;
+    const newPutEntered = new Promise<void>((resolve) => {
+      firstPutEntered = resolve;
+    });
+    await repo.localUpsert(brandNew, u1.user.id);
+    const newPush1 = engine.push();
+    await newPutEntered;
+    await repo.localUpsert({ ...brandNew, body: "<p>new v2</p>" }, u1.user.id);
+    const newPush2 = engine.push();
+    releaseFirstPut();
+    await Promise.all([newPush1, newPush2]);
+
+    const afterNew = await repo.list(u1.user.id);
+    expect(afterNew.filter((n) => n.title.includes("(Conflict copy)"))).toHaveLength(0);
+    expect(afterNew.find((n) => n.id === newId)?.body).toBe("<p>new v2</p>");
+    expect(afterNew.find((n) => n.id === newId)?.syncStatus).toBe("synced");
+
+    // #3: Dropped PUT response + continued typing -> recognized via last_op_id
+    dropNextPutResponse = true;
+    const savedNew = afterNew.find((n) => n.id === newId)!;
+    await repo.localUpsert({ ...savedNew, body: "<p>v3 lost response</p>" }, u1.user.id);
+    await engine.push(); // fails with simulated network drop after server applied
+    expect(engine.getState().phase).toBe("error");
+
+    await repo.localUpsert({ ...savedNew, body: "<p>v4 after drop</p>" }, u1.user.id);
+    await engine.push();
+    const afterDrop = await repo.list(u1.user.id);
+    expect(afterDrop.filter((n) => n.title.includes("(Conflict copy)"))).toHaveLength(0);
+    expect(afterDrop.find((n) => n.id === newId)?.body).toBe("<p>v4 after drop</p>");
+    expect(afterDrop.find((n) => n.id === newId)?.syncStatus).toBe("synced");
+
+    // #4: Laptop edits note, Phone only soft-deletes stale version -> server keeps Laptop edit, 0 conflict copies
+    const currentRes = await callWorker(env, `/api/notes?ids=${existingId}`, {
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    const serverExistingRow = (currentRes.json.ownRows as Array<Record<string, unknown>>)[0]!;
+    const laptopEdited: Note = {
+      id: existingId,
+      userId: u1.user.id,
+      title: serverExistingRow.title as string,
+      body: "<p>Laptop edited after sync</p>",
+      tags: [],
+      isPinned: false,
+      isArchived: false,
+      lockHash: null,
+      reminderAt: null,
+      folder: "",
+      workspaceId: null,
+      deletedAt: null,
+      createdAt: serverExistingRow.created_at as string,
+      updatedAt: "2026-12-20T14:50:00.000Z",
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${existingId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(laptopEdited, serverExistingRow.updated_at as string)),
+    });
+
+    // Phone (still at v3) soft-deletes without changing content
+    await repo.localSoftDelete(existingId, u1.user.id);
+    await engine.push();
+
+    const afterDeleteConflict = await repo.list(u1.user.id);
+    expect(afterDeleteConflict.filter((n) => n.title.includes("(Conflict copy)"))).toHaveLength(0);
+    const resolvedExisting = afterDeleteConflict.find((n) => n.id === existingId);
+    expect(resolvedExisting?.body).toBe("<p>Laptop edited after sync</p>");
+    expect(resolvedExisting?.deletedAt).toBeNull();
+
+    await db.delete();
   });
 });

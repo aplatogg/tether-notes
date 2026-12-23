@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS notes (
   folder TEXT NOT NULL DEFAULT '',
   workspace_id TEXT REFERENCES workspaces(id) ON DELETE SET NULL,
   deleted_at TEXT,
+  last_op_id TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );

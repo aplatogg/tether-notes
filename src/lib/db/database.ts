@@ -10,6 +10,10 @@ export interface OutboxMutation {
   payload: Note;
   /** Last server updatedAt known before this mutation chain started (null = newly created locally). */
   baseUpdatedAt?: string | null;
+  /** Prior operation IDs coalesced into this outbox entry so server recognizes lost-response retries. */
+  priorOperationIds?: string[];
+  /** False when a soft-delete was queued on an unmodified synced note. */
+  contentModified?: boolean;
   operationId: string;
   attempts: number;
   createdAt: string;

@@ -271,6 +271,31 @@ function isPlainObject(value) {
   return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
+function parseOpId(value) {
+  if (typeof value !== "string") return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 && trimmed.length <= 128 ? trimmed : null;
+}
+
+function parsePriorOpIds(arr, operationId) {
+  const out = [];
+  const seen = new Set();
+  if (Array.isArray(arr)) {
+    for (const item of arr) {
+      const id = parseOpId(item);
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        out.push(id);
+        if (out.length >= 10) break;
+      }
+    }
+  }
+  if (operationId && !seen.has(operationId)) {
+    out.push(operationId);
+  }
+  return out;
+}
+
 function noteContentMatches(existing, candidate) {
   const existingTags = JSON.stringify(parseTags(existing.tags));
   const candidateTags = JSON.stringify(candidate.tags);
@@ -785,7 +810,7 @@ export default {
           !userRow.password_hash.startsWith("pbkdf2:") ||
           !(await verifyPassword(currentPassword, userRow.password_hash))
         ) {
-          return errorJson(request, "Current password is incorrect.", 401);
+          return errorJson(request, "Current password is incorrect.", 403);
         }
 
         const newHash = await hashPassword(newPassword);
@@ -828,7 +853,7 @@ export default {
           password.length > 128 ||
           !(await verifyPassword(password, userRow.password_hash))
         ) {
-          return errorJson(request, "Invalid password.", 401);
+          return errorJson(request, "Invalid password.", 403);
         }
 
         const now = new Date().toISOString();
@@ -1083,6 +1108,8 @@ export default {
           }
           baseUpdatedAtRaw = row.base_updated_at;
         }
+        const operationId = parseOpId(row.operation_id);
+        const knownOpIds = parsePriorOpIds(row.prior_operation_ids, operationId);
 
         const reminderAt =
           row.reminder_at !== null && row.reminder_at !== undefined
@@ -1125,7 +1152,7 @@ export default {
         const normArchived = row.is_archived ? 1 : 0;
 
         let existing = await env.DB.prepare(
-          "SELECT id, user_id, workspace_id, lock_hash FROM notes WHERE id = ?",
+          "SELECT id, user_id, workspace_id, lock_hash, updated_at, last_op_id FROM notes WHERE id = ?",
         )
           .bind(noteId)
           .first();
@@ -1137,8 +1164,8 @@ export default {
           const insRes = await env.DB.prepare(
             `INSERT OR IGNORE INTO notes (
                id, user_id, title, body, tags, is_pinned, is_archived, lock_hash,
-               reminder_at, folder, workspace_id, deleted_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               reminder_at, folder, workspace_id, deleted_at, last_op_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
             .bind(
               noteId,
@@ -1153,6 +1180,7 @@ export default {
               normFolder,
               targetWs,
               deletedAt,
+              operationId,
               createdAt,
               updatedAt,
             )
@@ -1163,7 +1191,7 @@ export default {
             return json(request, { note: serializeNoteRow(created) });
           }
           existing = await env.DB.prepare(
-            "SELECT id, user_id, workspace_id, lock_hash FROM notes WHERE id = ?",
+            "SELECT id, user_id, workspace_id, lock_hash, updated_at, last_op_id FROM notes WHERE id = ?",
           )
             .bind(noteId)
             .first();
@@ -1190,18 +1218,40 @@ export default {
 
         if (hasBaseVersion) {
           let writeUpdatedAt = updatedAt;
-          if (baseUpdatedAtCanon && Date.parse(writeUpdatedAt) <= Date.parse(baseUpdatedAtCanon)) {
-            writeUpdatedAt = new Date(Date.parse(baseUpdatedAtCanon) + 1).toISOString();
+          const baseMs = baseUpdatedAtCanon ? Date.parse(baseUpdatedAtCanon) : NaN;
+          const existingMs = existing.updated_at ? Date.parse(existing.updated_at) : NaN;
+          const floorMs = Math.max(
+            Number.isFinite(baseMs) ? baseMs : 0,
+            Number.isFinite(existingMs) ? existingMs : 0,
+          );
+          if (floorMs > 0 && Date.parse(writeUpdatedAt) <= floorMs) {
+            writeUpdatedAt = new Date(floorMs + 1).toISOString();
           }
+
+          let matchClause = "";
+          const matchArgs = [];
+          if (baseUpdatedAtRaw !== null && knownOpIds.length > 0) {
+            const opPlaceholders = knownOpIds.map(() => "?").join(", ");
+            matchClause = `((updated_at = ? OR updated_at = ?) OR last_op_id IN (${opPlaceholders}))`;
+            matchArgs.push(baseUpdatedAtRaw, baseUpdatedAtCanon, ...knownOpIds);
+          } else if (baseUpdatedAtRaw !== null) {
+            matchClause = "(updated_at = ? OR updated_at = ?)";
+            matchArgs.push(baseUpdatedAtRaw, baseUpdatedAtCanon);
+          } else if (knownOpIds.length > 0) {
+            const opPlaceholders = knownOpIds.map(() => "?").join(", ");
+            matchClause = `last_op_id IN (${opPlaceholders})`;
+            matchArgs.push(...knownOpIds);
+          }
+
           let updatedChanges = 0;
-          if (baseUpdatedAtRaw !== null) {
+          if (matchClause) {
             if (isOwner) {
               const res = await env.DB.prepare(
                 `UPDATE notes SET
                    title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
                    lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
-                   deleted_at = ?, updated_at = ?
-                 WHERE id = ? AND user_id = ? AND (updated_at = ? OR updated_at = ?)`,
+                   deleted_at = ?, last_op_id = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ? AND ${matchClause}`,
               )
                 .bind(
                   normTitle,
@@ -1214,11 +1264,11 @@ export default {
                   normFolder,
                   targetWs,
                   deletedAt,
+                  operationId,
                   writeUpdatedAt,
                   noteId,
                   auth.user.id,
-                  baseUpdatedAtRaw,
-                  baseUpdatedAtCanon,
+                  ...matchArgs,
                 )
                 .run();
               updatedChanges = Number(res?.meta?.changes ?? 0);
@@ -1226,8 +1276,8 @@ export default {
               const res = await env.DB.prepare(
                 `UPDATE notes SET
                    title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
-                   reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
-                 WHERE id = ? AND (updated_at = ? OR updated_at = ?)
+                   reminder_at = ?, folder = ?, deleted_at = ?, last_op_id = ?, updated_at = ?
+                 WHERE id = ? AND ${matchClause}
                    AND lock_hash IS NULL
                    AND workspace_id = ?
                    AND EXISTS (
@@ -1244,10 +1294,10 @@ export default {
                   reminderAt,
                   normFolder,
                   deletedAt,
+                  operationId,
                   writeUpdatedAt,
                   noteId,
-                  baseUpdatedAtRaw,
-                  baseUpdatedAtCanon,
+                  ...matchArgs,
                   existing.workspace_id,
                   auth.user.id,
                 )
@@ -1278,7 +1328,11 @@ export default {
             workspace_id: targetWs,
             deleted_at: deletedAt,
           };
-          if (noteContentMatches(current, incomingCandidate) || current.updated_at === updatedAt) {
+          if (
+            noteContentMatches(current, incomingCandidate) ||
+            current.updated_at === updatedAt ||
+            Boolean(operationId && current.last_op_id === operationId)
+          ) {
             return json(request, { note: serializeNoteRow(current) });
           }
           return json(
@@ -1297,7 +1351,7 @@ export default {
             `UPDATE notes SET
                title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
                lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
-               deleted_at = ?, updated_at = ?
+               deleted_at = ?, last_op_id = NULL, updated_at = ?
              WHERE id = ? AND user_id = ? AND updated_at <= ?`,
           )
             .bind(
@@ -1321,7 +1375,7 @@ export default {
           await env.DB.prepare(
             `UPDATE notes SET
                title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
-               reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
+               reminder_at = ?, folder = ?, deleted_at = ?, last_op_id = NULL, updated_at = ?
              WHERE id = ? AND updated_at <= ?
                AND lock_hash IS NULL
                AND workspace_id = ?
@@ -1384,6 +1438,8 @@ export default {
           }
           baseUpdatedAtRaw = row.base_updated_at;
         }
+        const operationId = parseOpId(row?.operation_id);
+        const knownOpIds = parsePriorOpIds(row?.prior_operation_ids, operationId);
         let existing = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
         const now = new Date().toISOString();
 
@@ -1428,8 +1484,8 @@ export default {
           const insRes = await env.DB.prepare(
             `INSERT OR IGNORE INTO notes (
                id, user_id, title, body, tags, is_pinned, is_archived, lock_hash,
-               reminder_at, folder, workspace_id, deleted_at, created_at, updated_at
-             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+               reminder_at, folder, workspace_id, deleted_at, last_op_id, created_at, updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           )
             .bind(
               noteId,
@@ -1444,6 +1500,7 @@ export default {
               String(row.folder ?? "").slice(0, 60),
               targetWs,
               deletedAt,
+              operationId,
               createdAt,
               updatedAt,
             )
@@ -1527,18 +1584,40 @@ export default {
 
         if (hasBaseVersion) {
           let writeUpdatedAt = updatedAt;
-          if (baseUpdatedAtCanon && Date.parse(writeUpdatedAt) <= Date.parse(baseUpdatedAtCanon)) {
-            writeUpdatedAt = new Date(Date.parse(baseUpdatedAtCanon) + 1).toISOString();
+          const baseMs = baseUpdatedAtCanon ? Date.parse(baseUpdatedAtCanon) : NaN;
+          const existingMs = existing.updated_at ? Date.parse(existing.updated_at) : NaN;
+          const floorMs = Math.max(
+            Number.isFinite(baseMs) ? baseMs : 0,
+            Number.isFinite(existingMs) ? existingMs : 0,
+          );
+          if (floorMs > 0 && Date.parse(writeUpdatedAt) <= floorMs) {
+            writeUpdatedAt = new Date(floorMs + 1).toISOString();
           }
+
+          let matchClause = "";
+          const matchArgs = [];
+          if (baseUpdatedAtRaw !== null && knownOpIds.length > 0) {
+            const opPlaceholders = knownOpIds.map(() => "?").join(", ");
+            matchClause = `((updated_at = ? OR updated_at = ?) OR last_op_id IN (${opPlaceholders}))`;
+            matchArgs.push(baseUpdatedAtRaw, baseUpdatedAtCanon, ...knownOpIds);
+          } else if (baseUpdatedAtRaw !== null) {
+            matchClause = "(updated_at = ? OR updated_at = ?)";
+            matchArgs.push(baseUpdatedAtRaw, baseUpdatedAtCanon);
+          } else if (knownOpIds.length > 0) {
+            const opPlaceholders = knownOpIds.map(() => "?").join(", ");
+            matchClause = `last_op_id IN (${opPlaceholders})`;
+            matchArgs.push(...knownOpIds);
+          }
+
           let updatedChanges = 0;
-          if (baseUpdatedAtRaw !== null) {
+          if (matchClause) {
             if (isOwner) {
               const res = await env.DB.prepare(
                 `UPDATE notes SET
                    title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
                    lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
-                   deleted_at = ?, updated_at = ?
-                 WHERE id = ? AND user_id = ? AND (updated_at = ? OR updated_at = ?)`,
+                   deleted_at = ?, last_op_id = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ? AND ${matchClause}`,
               )
                 .bind(
                   normTitle,
@@ -1551,11 +1630,11 @@ export default {
                   normFolder,
                   targetWs,
                   deletedAt,
+                  operationId,
                   writeUpdatedAt,
                   noteId,
                   auth.user.id,
-                  baseUpdatedAtRaw,
-                  baseUpdatedAtCanon,
+                  ...matchArgs,
                 )
                 .run();
               updatedChanges = Number(res?.meta?.changes ?? 0);
@@ -1563,8 +1642,8 @@ export default {
               const res = await env.DB.prepare(
                 `UPDATE notes SET
                    title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
-                   reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
-                 WHERE id = ? AND (updated_at = ? OR updated_at = ?)
+                   reminder_at = ?, folder = ?, deleted_at = ?, last_op_id = ?, updated_at = ?
+                 WHERE id = ? AND ${matchClause}
                    AND lock_hash IS NULL
                    AND workspace_id = ?
                    AND EXISTS (
@@ -1581,10 +1660,10 @@ export default {
                   reminderAt,
                   normFolder,
                   deletedAt,
+                  operationId,
                   writeUpdatedAt,
                   noteId,
-                  baseUpdatedAtRaw,
-                  baseUpdatedAtCanon,
+                  ...matchArgs,
                   existing.workspace_id,
                   auth.user.id,
                 )
@@ -1615,7 +1694,11 @@ export default {
             workspace_id: targetWs,
             deleted_at: deletedAt,
           };
-          if (current.deleted_at !== null || noteContentMatches(current, incomingCandidate)) {
+          if (
+            current.deleted_at !== null ||
+            noteContentMatches(current, incomingCandidate) ||
+            Boolean(operationId && current.last_op_id === operationId)
+          ) {
             return json(request, { note: serializeNoteRow(current) });
           }
           return json(
@@ -1634,7 +1717,7 @@ export default {
             `UPDATE notes SET
                title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
                lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
-               deleted_at = ?, updated_at = ?
+               deleted_at = ?, last_op_id = NULL, updated_at = ?
              WHERE id = ? AND user_id = ? AND updated_at <= ?`,
           )
             .bind(
@@ -1658,7 +1741,7 @@ export default {
           await env.DB.prepare(
             `UPDATE notes SET
                title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
-               reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
+               reminder_at = ?, folder = ?, deleted_at = ?, last_op_id = NULL, updated_at = ?
              WHERE id = ? AND updated_at <= ?
                AND lock_hash IS NULL
                AND workspace_id = ?

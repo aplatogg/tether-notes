@@ -19,6 +19,8 @@ export interface SyncEngineState {
 
 export interface SyncMutationOptions {
   baseUpdatedAt?: string | null;
+  operationId?: string;
+  priorOperationIds?: readonly string[];
 }
 
 export interface SyncMutationResult {
@@ -581,10 +583,15 @@ async stop(): Promise<void> {
     for (const mutation of mutations) {
       if (this.stopped || this.stopping || token !== this.runToken) return;
       try {
-        const mutOpts: SyncMutationOptions | undefined =
-          mutation.baseUpdatedAt !== undefined
+        const mutOpts: SyncMutationOptions = {
+          ...(mutation.baseUpdatedAt !== undefined
             ? { baseUpdatedAt: mutation.baseUpdatedAt }
-            : undefined;
+            : {}),
+          operationId: mutation.operationId,
+          ...(mutation.priorOperationIds && mutation.priorOperationIds.length > 0
+            ? { priorOperationIds: mutation.priorOperationIds }
+            : {}),
+        };
         const rawRes =
           mutation.kind === "delete"
             ? await this.adapter.softDelete(mutation.payload, mutOpts)

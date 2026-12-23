@@ -350,6 +350,10 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         ...(options?.baseUpdatedAt !== undefined
           ? { base_updated_at: options.baseUpdatedAt }
           : {}),
+        ...(options?.operationId ? { operation_id: options.operationId } : {}),
+        ...(options?.priorOperationIds && options.priorOperationIds.length > 0
+          ? { prior_operation_ids: [...options.priorOperationIds] }
+          : {}),
       };
       try {
         const res = await client.request<{ note?: unknown }>(
@@ -379,6 +383,10 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         ...noteToRemoteRow(note),
         ...(options?.baseUpdatedAt !== undefined
           ? { base_updated_at: options.baseUpdatedAt }
+          : {}),
+        ...(options?.operationId ? { operation_id: options.operationId } : {}),
+        ...(options?.priorOperationIds && options.priorOperationIds.length > 0
+          ? { prior_operation_ids: [...options.priorOperationIds] }
           : {}),
       };
       try {

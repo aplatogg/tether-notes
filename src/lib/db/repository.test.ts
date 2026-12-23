@@ -161,6 +161,7 @@ describe("NotesRepository", () => {
         kind: "delete",
         payload: deleted,
         baseUpdatedAt: "2026-11-20T00:00:00.000Z",
+        contentModified: false,
         operationId: "operation-1",
         attempts: 0,
         createdAt: currentTime,
@@ -198,6 +199,7 @@ describe("NotesRepository", () => {
         kind: "upsert",
         payload: saved,
         baseUpdatedAt: null,
+        priorOperationIds: ["operation-1"],
         operationId: "operation-2",
         attempts: 0,
         createdAt: NOW,
@@ -219,6 +221,7 @@ describe("NotesRepository", () => {
         kind: "delete",
         payload: deleted,
         baseUpdatedAt: null,
+        priorOperationIds: ["operation-1"],
         operationId: "operation-2",
         attempts: 0,
         createdAt: NOW,
@@ -246,12 +249,34 @@ describe("NotesRepository", () => {
         kind: "upsert",
         payload: restored,
         baseUpdatedAt: null,
+        priorOperationIds: ["operation-1", "operation-2"],
         operationId: "operation-3",
         attempts: 0,
         createdAt: NOW,
         updatedAt: currentTime,
       },
     ]);
+  });
+
+  test("preserves undefined baseUpdatedAt on legacy outbox rows across coalesced edits", async () => {
+    const legacy = makeNote({ syncStatus: "pending" });
+    await database.notes.put(legacy);
+    await database.outbox.put({
+      noteId: legacy.id,
+      userId: legacy.userId,
+      kind: "upsert",
+      payload: legacy,
+      operationId: "legacy-op-0",
+      attempts: 0,
+      createdAt: NOW,
+      updatedAt: NOW,
+    });
+    currentTime = "2026-11-24T13:00:00.000Z";
+    await repository.localUpsert({ ...legacy, title: "Edited on upgraded app" });
+    const [outbox] = await repository.listOutbox();
+    expect(outbox).toBeDefined();
+    expect("baseUpdatedAt" in outbox!).toBe(false);
+    expect(outbox?.priorOperationIds).toEqual(["legacy-op-0"]);
   });
 
   test("applies a remote upsert as synced without queuing a mutation", async () => {
