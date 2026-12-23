@@ -217,7 +217,11 @@ export class NotesRepository {
     }
   }
 
-  async localUpsert(value: Note, actorUserId?: string | null): Promise<Note> {
+  async localUpsert(
+    value: Note,
+    actorUserId?: string | null,
+    editedFrom?: string | null,
+  ): Promise<Note> {
     const input = parseNote(value);
     const timestamp = timestampSchema.parse(this.now());
     const operationId = z.string().min(1).parse(this.createOperationId());
@@ -234,7 +238,7 @@ export class NotesRepository {
           existingMutation !== undefined
             ? existingMutation.baseUpdatedAt
             : existingNote && existingNote.syncStatus === "synced"
-              ? existingNote.updatedAt
+              ? (editedFrom ?? existingNote.updatedAt)
               : null;
         const priorOperationIds =
           existingMutation !== undefined

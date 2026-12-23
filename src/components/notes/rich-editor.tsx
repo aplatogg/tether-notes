@@ -1007,6 +1007,25 @@ export function RichEditor({
   const hasLocalEditWhileFocusedRef = useRef(false);
   const isDirtyRef = useRef(isDirty);
 
+  function applyExternalContent(instance: Editor, html: string) {
+    const wasFocused = instance.isFocused;
+    const prevSelection = wasFocused
+      ? { from: instance.state.selection.from, to: instance.state.selection.to }
+      : null;
+    instance.commands.setContent(html, { emitUpdate: false });
+    lastEmittedHtmlRef.current = instance.getHTML();
+    if (prevSelection) {
+      const maxPos = instance.state.doc.content.size;
+      const from = Math.max(0, Math.min(prevSelection.from, maxPos));
+      const to = Math.max(from, Math.min(prevSelection.to, maxPos));
+      try {
+        instance.commands.setTextSelection({ from, to });
+      } catch {
+        // ignore if selection position cannot be resolved in the updated doc
+      }
+    }
+  }
+
   useEffect(() => {
     isDirtyRef.current = isDirty;
   }, [isDirty]);
@@ -1150,8 +1169,7 @@ export function RichEditor({
         const pendingExternal = pendingExternalValueRef.current;
         pendingExternalValueRef.current = null;
         if (pendingExternal && pendingExternal !== instance.getHTML()) {
-          instance.commands.setContent(pendingExternal, { emitUpdate: false });
-          lastEmittedHtmlRef.current = instance.getHTML();
+          applyExternalContent(instance, pendingExternal);
         }
       }
       window.setTimeout(() => {
@@ -1349,24 +1367,23 @@ export function RichEditor({
   }, [editor, onSaveShortcut, slashMatch, filteredSlashCommands, slashIndex, noteLinkMatch, noteLinkOpenManual, noteLinkCandidates, noteLinkIndex]);
 
   useEffect(() => {
-    if (!editor || isDirty || editor.isFocused) return;
+    if (!editor || isDirty) return;
     hasLocalEditWhileFocusedRef.current = false;
     const pendingExternal = pendingExternalValueRef.current;
     pendingExternalValueRef.current = null;
     if (pendingExternal && pendingExternal !== editor.getHTML()) {
-      editor.commands.setContent(pendingExternal, { emitUpdate: false });
-      lastEmittedHtmlRef.current = editor.getHTML();
+      applyExternalContent(editor, pendingExternal);
     }
   }, [editor, isDirty]);
 
   useEffect(() => {
     if (!editor) return;
-    editor.setEditable(!readOnly);
+    editor.setEditable(!readOnly, false);
   }, [editor, readOnly]);
 
-  // Remote updates (Realtime from another device) refresh the document only while
-  // this editor is unfocused, and skip updates that echo our own last emitted HTML
-  // so ProseMirror's Undo/Redo history is never wiped on blur.
+  // Remote updates (Realtime / polling from another device) refresh the document
+  // unless the editor is actively focused with unsaved local edits, and preserve
+  // selection bounds when updating an idle focused editor.
   useEffect(() => {
     if (!editor) return;
     if (value === lastEmittedHtmlRef.current) {
@@ -1378,13 +1395,12 @@ export function RichEditor({
       pendingExternalValueRef.current = null;
       return;
     }
-    if (editor.isFocused) {
+    if (editor.isFocused && isDirtyRef.current) {
       pendingExternalValueRef.current = incoming;
       return;
     }
     pendingExternalValueRef.current = null;
-    editor.commands.setContent(incoming, { emitUpdate: false });
-    lastEmittedHtmlRef.current = editor.getHTML();
+    applyExternalContent(editor, incoming);
   }, [editor, value]);
 
   if (!editor) {

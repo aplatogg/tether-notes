@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import worker from "../../../worker/src/index.js";
 import { createCloudflareSyncAdapter } from "@/lib/cloudflare/adapter";
 import { CloudflareTetherClient } from "@/lib/cloudflare/client";
@@ -853,5 +853,189 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
     expect(resolvedExisting?.deletedAt).toBeNull();
 
     await db.delete();
+  });
+
+  it("Audit dddd059 #1 & #4: editedFrom preserves both devices' edits during continuous typing, and in-flight digest does not delete newly created notes", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "twodevice@example.com");
+    const t0 = "2026-12-23T05:00:00.000Z";
+    const t1 = "2026-12-23T05:01:00.000Z";
+    const noteId = crypto.randomUUID();
+
+    const baseNote: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Shared Note", body: "<p>Base</p>" }),
+      id: noteId,
+      createdAt: t0,
+      updatedAt: t0,
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(baseNote, null)),
+    });
+
+    const client = createWorkerBackedClient(env);
+    await client.auth.signInWithPassword({ email: "twodevice@example.com", password: "Password123!" });
+    const adapter = createCloudflareSyncAdapter(client);
+    const db = createNotesDatabase(`dddd059-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    let clockMs = Date.parse("2026-12-23T05:02:00.000Z");
+    const repo = new NotesRepository(db, { now: () => new Date((clockMs += 1000)).toISOString() });
+    const engine = new SyncEngine(repo, adapter, u1.user.id, {
+      pollIntervalMs: 0,
+      maxAttempts: 1,
+      sleep: async () => undefined,
+    });
+    await repo.applyRemoteUpsert(baseNote);
+
+    // Device B edits note on server to T1, and Device A's IndexedDB receives T1 via polling
+    const deviceBNote: Note = {
+      ...baseNote,
+      body: "<p>Device B edit</p>",
+      updatedAt: t1,
+    };
+    await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(deviceBNote, t0)),
+    });
+    await repo.mergeRemote(deviceBNote);
+
+    // Device A's editor had candidate from T0 and user kept typing without pause -> passes editedFrom = t0
+    await repo.localUpsert(
+      { ...baseNote, body: "<p>Device A continuous typing</p>" },
+      u1.user.id,
+      t0,
+    );
+    await engine.push();
+
+    const allAfter = await repo.list(u1.user.id);
+    const mainNote = allAfter.find((n) => n.id === noteId);
+    const conflictCopy = allAfter.find((n) => n.id !== noteId && n.title.includes("(Conflict copy)"));
+    expect(mainNote?.body).toBe("<p>Device B edit</p>");
+    expect(conflictCopy?.body).toBe("<p>Device A continuous typing</p>");
+    expect(conflictCopy?.syncStatus).toBe("synced");
+    await db.delete();
+
+    // #4: Note created & pushed while /api/notes/digest is in flight must NOT be deleted locally
+    const origSetInterval = globalThis.setInterval;
+    const origClearInterval = globalThis.clearInterval;
+    let pollCallback: (() => void) | null = null;
+    globalThis.setInterval = ((fn: () => void) => {
+      pollCallback = fn;
+      return 1 as unknown as ReturnType<typeof setInterval>;
+    }) as typeof setInterval;
+    globalThis.clearInterval = (() => undefined) as typeof clearInterval;
+
+    try {
+      const n1: Note = {
+        ...createDraftNote({ userId: u1.user.id, title: "N1", body: "<p>1</p>" }),
+        createdAt: t0,
+        updatedAt: t0,
+        syncStatus: "synced",
+      };
+      const n2: Note = {
+        ...createDraftNote({ userId: u1.user.id, title: "N2", body: "<p>2</p>" }),
+        createdAt: t1,
+        updatedAt: t1,
+        syncStatus: "synced",
+      };
+
+      let holdDigest = false;
+      let digestEntered!: () => void;
+      let releaseDigest!: () => void;
+      let digestCallCount = 0;
+
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input, init) => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.endsWith("/api/notes/digest")) {
+          digestCallCount += 1;
+          if (holdDigest) {
+            holdDigest = false;
+            digestEntered();
+            await new Promise<void>((resolve) => {
+              releaseDigest = resolve;
+            });
+            return new Response(
+              JSON.stringify({
+                notes: [{ id: n1.id, updated_at: n1.updatedAt }],
+                wsHash: "ws1",
+              }),
+              { status: 200, headers: { "Content-Type": "application/json" } },
+            );
+          }
+          // Initial or post-delete digest
+          const list =
+            digestCallCount <= 1
+              ? [{ id: n1.id, updated_at: n1.updatedAt }]
+              : [{ id: n2.id, updated_at: n2.updatedAt }];
+          return new Response(JSON.stringify({ notes: list, wsHash: "ws1" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        if (urlStr.endsWith("/api/notes")) {
+          return new Response(
+            JSON.stringify({
+              ownRows: [makeRemotePayload(n1)],
+              grantedRows: [],
+              shareMeta: { owners: [], groups: [] },
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        if (urlStr.includes(`/api/notes/${n2.id}`) && init?.method === "PUT") {
+          return new Response(JSON.stringify({ note: makeRemotePayload(n2) }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        return origFetch(input, init);
+      }) as typeof fetch;
+
+      const raceClient = new CloudflareTetherClient("https://api.tether.test");
+      raceClient.request = (async <T,>(path: string, init: RequestInit = {}) => {
+        const res = await globalThis.fetch(`https://api.tether.test${path}`, init);
+        return (await res.json()) as T;
+      }) as typeof raceClient.request;
+
+      const raceAdapter = createCloudflareSyncAdapter(raceClient);
+      await raceAdapter.pull(u1.user.id);
+      const onRemoteDelete = vi.fn();
+      const stop = await raceAdapter.subscribe?.(
+        u1.user.id,
+        vi.fn(),
+        vi.fn(),
+        onRemoteDelete,
+      );
+
+      // Start poll while digest is in flight
+      holdDigest = true;
+      const digestInFlight = new Promise<void>((resolve) => {
+        digestEntered = resolve;
+      });
+      (pollCallback as (() => void) | null)?.();
+      await digestInFlight;
+
+      // Create & upsert n2 while digest is still in flight
+      await raceAdapter.upsert(n2);
+      releaseDigest();
+      await new Promise((resolve) => setTimeout(resolve, 10));
+
+      // n2 must NOT be deleted!
+      expect(onRemoteDelete).not.toHaveBeenCalledWith(n2.id);
+
+      // Next poll where n1 is absent (and n1 WAS in knownBefore) -> n1 IS deleted
+      (pollCallback as (() => void) | null)?.();
+      await vi.waitFor(() => expect(onRemoteDelete).toHaveBeenCalledWith(n1.id));
+      await stop?.();
+    } finally {
+      globalThis.setInterval = origSetInterval;
+      globalThis.clearInterval = origClearInterval;
+    }
   });
 });

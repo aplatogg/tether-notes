@@ -277,9 +277,9 @@ export function useNotesWorkspace(
     return saved;
   }
 
-async function saveNote(note: Note): Promise<Note> {
+async function saveNote(note: Note, baseUpdatedAt?: string | null): Promise<Note> {
     const saved = await withRepository((activeRepository) =>
-      activeRepository.localUpsert(note, userId),
+      activeRepository.localUpsert(note, userId, baseUpdatedAt),
     );
     applyLocalPatch(saved);
     void engineRef.current?.push();

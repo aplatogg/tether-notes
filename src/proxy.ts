@@ -57,7 +57,7 @@ export function proxy(request: NextRequest) {
     "font-src 'self' data:",
     // BYOK AI summary posts to the user's own OpenAI-compatible endpoint, so any
     // https origin (or local loopback Ollama/LM Studio) must be allowed.
-    "connect-src 'self' https: http://localhost:* http://127.0.0.1:* http://[::1]:*",
+    "connect-src 'self' https: http://localhost:* http://127.0.0.1:*",
     "worker-src 'self' blob:",
     "manifest-src 'self'",
     "object-src 'none'",

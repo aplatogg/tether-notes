@@ -285,6 +285,7 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
     },
 
     async pullDelta(userId, localVersions): Promise<DeltaPullResult> {
+      const knownBefore = new Set(knownUpdatedAt.keys());
       const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
         method: "GET",
       });
@@ -315,8 +316,8 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
       hasPulledForUserId = userId;
       lastPulledWsHash = digest.wsHash ?? lastPulledWsHash;
 
-      for (const id of Array.from(knownUpdatedAt.keys())) {
-        if (!allRemoteIds.has(id)) {
+      for (const id of knownBefore) {
+        if (knownUpdatedAt.has(id) && !allRemoteIds.has(id)) {
           knownUpdatedAt.delete(id);
         }
       }
@@ -469,6 +470,7 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
             return;
           }
 
+          const knownBefore = new Set(knownUpdatedAt.keys());
           const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
             method: "GET",
           });
@@ -484,8 +486,8 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
             }
           }
           const deletedIds: string[] = [];
-          for (const prevId of knownUpdatedAt.keys()) {
-            if (!digestIds.has(prevId)) {
+          for (const prevId of knownBefore) {
+            if (knownUpdatedAt.has(prevId) && !digestIds.has(prevId)) {
               deletedIds.push(prevId);
             }
           }

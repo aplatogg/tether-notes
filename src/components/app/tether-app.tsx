@@ -301,6 +301,10 @@ function NotesWorkspace({
   const [changePwError, setChangePwError] = useState<string | null>(null);
   const [changePwSuccess, setChangePwSuccess] = useState<string | null>(null);
   const [changePwBusy, setChangePwBusy] = useState(false);
+  const [deleteAcctOpen, setDeleteAcctOpen] = useState(false);
+  const [deleteAcctConfirm, setDeleteAcctConfirm] = useState("");
+  const [deleteAcctPw, setDeleteAcctPw] = useState("");
+  const [deleteAcctError, setDeleteAcctError] = useState<string | null>(null);
   const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -649,16 +653,32 @@ function NotesWorkspace({
       autosaveTimerRef.current = null;
     }
     try {
-      const saved = await workspace.saveNote({
-        ...candidate,
-        tags: normalizeTags(candidate.tags),
-      });
+      const saved = await workspace.saveNote(
+        {
+          ...candidate,
+          tags: normalizeTags(candidate.tags),
+        },
+        candidate.updatedAt,
+      );
       lastFlushedRevisionRef.current = revision;
 
       if (draftRevision.current === revision && selectedIdRef.current === saved.id) {
         activeDraftRef.current = saved;
         setDraft(saved);
         setDirtyState(false);
+      } else if (selectedIdRef.current === saved.id) {
+        if (activeDraftRef.current?.id === saved.id) {
+          activeDraftRef.current = {
+            ...activeDraftRef.current,
+            updatedAt: saved.updatedAt,
+            syncStatus: saved.syncStatus,
+          };
+        }
+        setDraft((current) =>
+          current && current.id === saved.id
+            ? { ...current, updatedAt: saved.updatedAt, syncStatus: saved.syncStatus }
+            : current,
+        );
       }
     } catch {
       // The workspace exposes the storage error without discarding editor state.
@@ -1417,6 +1437,14 @@ async function handleDeleteForever() {
 
     if (event.key === "Escape") {
       if (event.defaultPrevented) return;
+      if (changePwOpen && !changePwBusy) {
+        setChangePwOpen(false);
+        return;
+      }
+      if (deleteAcctOpen && !isDeletingAccount) {
+        setDeleteAcctOpen(false);
+        return;
+      }
       if (paletteOpen || accountOpen || membersDialog || wsMenu) {
         setPaletteOpen(false);
         setAccountOpen(false);
@@ -1482,25 +1510,37 @@ async function handleDeleteForever() {
     }
   }
 
-  async function handleDeleteAccountClick() {
+  function openDeleteAccountDialog() {
     if (!onDeleteAccount) return;
-    const typed = window.prompt(
-      "Type DELETE to permanently delete your Tether Notes account and all synced cloud notes. This cannot be undone.",
-    );
-    if (typed !== "DELETE") return;
-    const password = window.prompt("Enter your account password to confirm deletion:");
-    if (!password) return;
+    setAccountOpen(false);
+    setDeleteAcctConfirm("");
+    setDeleteAcctPw("");
+    setDeleteAcctError(null);
+    setDeleteAcctOpen(true);
+  }
+
+  async function handleDeleteAccountSubmit() {
+    if (!onDeleteAccount || isDeletingAccount) return;
+    setDeleteAcctError(null);
+    if (deleteAcctConfirm.trim() !== "DELETE") {
+      setDeleteAcctError("Type DELETE in uppercase to confirm.");
+      return;
+    }
+    if (!deleteAcctPw) {
+      setDeleteAcctError("Enter your account password.");
+      return;
+    }
     await flushCurrentDraft();
     setIsDeletingAccount(true);
     skipFlushOnUnmountRef.current = true;
     try {
-      await onDeleteAccount(password);
+      await onDeleteAccount(deleteAcctPw);
+      setDeleteAcctOpen(false);
     } catch (error) {
       skipFlushOnUnmountRef.current = false;
-      window.alert(error instanceof Error ? error.message : String(error));
+      setDeleteAcctError(error instanceof Error ? error.message : String(error));
     } finally {
       setIsDeletingAccount(false);
-      setAccountOpen(false);
     }
   }
 
@@ -2194,7 +2234,7 @@ async function handleDeleteForever() {
                       <button
                         type="button"
                         className="signout-button is-danger"
-                        onClick={() => void handleDeleteAccountClick()}
+                        onClick={openDeleteAccountDialog}
                         disabled={isSigningOut || isDeletingAccount}
                       >
                         <Trash2 aria-hidden="true" />
@@ -2404,6 +2444,65 @@ async function handleDeleteForever() {
               </button>
               <button type="submit" className="primary-button" disabled={changePwBusy}>
                 {changePwBusy ? "Updating…" : "Update password"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
+
+      {deleteAcctOpen ? (
+        <div
+          className="pin-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Delete account"
+        >
+          <form
+            className="pin-dialog"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleDeleteAccountSubmit();
+            }}
+          >
+            <h2>Delete account</h2>
+            <p>
+              Permanently delete your Tether Notes account and all synced cloud notes. This cannot be undone.
+            </p>
+            <label className="sr-only" htmlFor="delete-acct-confirm">Type DELETE to confirm</label>
+            <input
+              id="delete-acct-confirm"
+              type="text"
+              autoFocus
+              autoComplete="off"
+              placeholder="Type DELETE"
+              value={deleteAcctConfirm}
+              onChange={(event) => setDeleteAcctConfirm(event.target.value)}
+            />
+            <label className="sr-only" htmlFor="delete-acct-pw">Account password</label>
+            <input
+              id="delete-acct-pw"
+              type="password"
+              autoComplete="current-password"
+              placeholder="Account password"
+              value={deleteAcctPw}
+              onChange={(event) => setDeleteAcctPw(event.target.value)}
+            />
+            {deleteAcctError ? <p className="form-error" role="alert">{deleteAcctError}</p> : null}
+            <div className="pin-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={isDeletingAccount}
+                onClick={() => setDeleteAcctOpen(false)}
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                className="danger-link"
+                disabled={isDeletingAccount || deleteAcctConfirm.trim() !== "DELETE" || !deleteAcctPw}
+              >
+                {isDeletingAccount ? "Deleting…" : "Delete account"}
               </button>
             </div>
           </form>
