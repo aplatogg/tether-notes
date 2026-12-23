@@ -1338,4 +1338,187 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       globalThis.fetch = origFetch;
     }
   });
+
+  it("Site Owner Manage Users: list, create, revoke sessions, delete + access guards", async () => {
+    const env = createWorkerEnv();
+    const owner1 = await signUpUser(env, "mu-owner1@example.com", "OwnerOne1!");
+    const owner2 = await signUpUser(env, "mu-owner2@example.com", "OwnerTwo2!");
+    const regular = await signUpUser(env, "mu-regular@example.com", "RegularOne1!");
+    env.SITE_OWNER_IDS = `${owner1.user.id},${owner2.user.id}`;
+
+    // Create a note and workspace for regular user so counts are non-zero
+    const wsRes = await callWorker(env, "/api/workspaces", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${regular.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ name: "Regular WS" }),
+    });
+    expect(wsRes.status).toBe(201);
+
+    const noteId = crypto.randomUUID();
+    const nowIso = new Date().toISOString();
+    await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${regular.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: noteId,
+        user_id: regular.user.id,
+        title: "Reg note",
+        body: "<p>hello</p>",
+        tags: [],
+        is_pinned: false,
+        is_archived: false,
+        lock_hash: null,
+        reminder_at: null,
+        folder: "",
+        workspace_id: null,
+        deleted_at: null,
+        created_at: nowIso,
+        updated_at: nowIso,
+      }),
+    });
+
+    // 1. Non-owner gets 403 on all /api/admin/users endpoints
+    const listForbidden = await callWorker(env, "/api/admin/users", {
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(listForbidden.status).toBe(403);
+
+    const createForbidden = await callWorker(env, "/api/admin/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${regular.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "x@example.com", password: "Password1!" }),
+    });
+    expect(createForbidden.status).toBe(403);
+
+    const revokeForbidden = await callWorker(env, `/api/admin/users/${owner1.user.id}/revoke-sessions`, {
+      method: "POST",
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(revokeForbidden.status).toBe(403);
+
+    const delForbidden = await callWorker(env, `/api/admin/users/${owner1.user.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(delForbidden.status).toBe(403);
+
+    // 2. GET /api/admin/users returns all users with counts and is_site_owner flags
+    const listOk = await callWorker(env, "/api/admin/users", {
+      headers: { Authorization: `Bearer ${owner1.access_token}` },
+    });
+    expect(listOk.status).toBe(200);
+    const listed = listOk.json.users as Array<{
+      id: string;
+      email: string;
+      note_count: number;
+      workspace_count: number;
+      active_sessions: number;
+      is_site_owner: boolean;
+    }>;
+    expect(listed.length).toBe(3);
+    const regEntry = listed.find((u) => u.id === regular.user.id);
+    expect(regEntry?.note_count).toBe(1);
+    expect(regEntry?.workspace_count).toBe(1);
+    expect(regEntry?.active_sessions).toBeGreaterThanOrEqual(1);
+    expect(regEntry?.is_site_owner).toBe(false);
+    expect(listed.find((u) => u.id === owner1.user.id)?.is_site_owner).toBe(true);
+
+    // 3. POST /api/admin/users: validation, duplicate 409, and 201 create + signin
+    const badCreate = await callWorker(env, "/api/admin/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "not-an-email", password: "short" }),
+    });
+    expect(badCreate.status).toBe(400);
+
+    const dupCreate = await callWorker(env, "/api/admin/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: regular.user.email, password: "Password123!" }),
+    });
+    expect(dupCreate.status).toBe(409);
+
+    const created = await callWorker(env, "/api/admin/users", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "mu-created@example.com", password: "CreatedPass1!" }),
+    });
+    expect(created.status).toBe(201);
+    const createdUser = created.json.user as { id: string; email: string; is_site_owner: boolean };
+    expect(createdUser.email).toBe("mu-created@example.com");
+    expect(createdUser.is_site_owner).toBe(false);
+
+    const createdSignin = await callWorker(env, "/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "mu-created@example.com", password: "CreatedPass1!" }),
+    });
+    expect(createdSignin.status).toBe(200);
+
+    // 4. POST /api/admin/users/:id/revoke-sessions
+    const revokeMissing = await callWorker(
+      env,
+      `/api/admin/users/${crypto.randomUUID()}/revoke-sessions`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner1.access_token}` },
+      },
+    );
+    expect(revokeMissing.status).toBe(404);
+
+    const revokeReg = await callWorker(
+      env,
+      `/api/admin/users/${regular.user.id}/revoke-sessions`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner1.access_token}` },
+      },
+    );
+    expect(revokeReg.status).toBe(200);
+    expect((revokeReg.json as { revoked: number }).revoked).toBeGreaterThanOrEqual(1);
+
+    const regMeAfter = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(regMeAfter.status).toBe(401);
+
+    // Owner revoking own sessions keeps current token valid
+    const revokeSelf = await callWorker(
+      env,
+      `/api/admin/users/${owner1.user.id}/revoke-sessions`,
+      {
+        method: "POST",
+        headers: { Authorization: `Bearer ${owner1.access_token}` },
+      },
+    );
+    expect(revokeSelf.status).toBe(200);
+    const ownerMeStillOk = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${owner1.access_token}` },
+    });
+    expect(ownerMeStillOk.status).toBe(200);
+
+    // 5. DELETE /api/admin/users/:id: blocks self (400) & other owner (403), deletes regular user (200)
+    const delSelf = await callWorker(env, `/api/admin/users/${owner1.user.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${owner1.access_token}` },
+    });
+    expect(delSelf.status).toBe(400);
+
+    const delOtherOwner = await callWorker(env, `/api/admin/users/${owner2.user.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${owner1.access_token}` },
+    });
+    expect(delOtherOwner.status).toBe(403);
+
+    const delReg = await callWorker(env, `/api/admin/users/${regular.user.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${owner1.access_token}` },
+    });
+    expect(delReg.status).toBe(200);
+
+    const regExists = env.sqlite
+      .prepare("SELECT id FROM users WHERE id = ?")
+      .get(regular.user.id);
+    expect(regExists).toBeUndefined();
+  });
 });

@@ -41,6 +41,7 @@ import {
   X,
 } from "lucide-react";
 import { AuthPanel } from "@/components/auth/auth-panel";
+import { AdminUsersModal } from "@/components/app/admin-users-modal";
 import { CommandPalette, type ThemeMode } from "@/components/app/command-palette";
 import { applyDocumentTheme } from "@/components/pwa/theme-sync";
 import { NoteEditor } from "@/components/notes/note-editor";
@@ -307,13 +308,7 @@ function NotesWorkspace({
   const [deleteAcctConfirm, setDeleteAcctConfirm] = useState("");
   const [deleteAcctPw, setDeleteAcctPw] = useState("");
   const [deleteAcctError, setDeleteAcctError] = useState<string | null>(null);
-  const [adminResetOpen, setAdminResetOpen] = useState(false);
-  const [adminResetEmail, setAdminResetEmail] = useState("");
-  const [adminResetPw, setAdminResetPw] = useState("");
-  const [adminResetConfirm, setAdminResetConfirm] = useState("");
-  const [adminResetError, setAdminResetError] = useState<string | null>(null);
-  const [adminResetSuccess, setAdminResetSuccess] = useState<string | null>(null);
-  const [adminResetBusy, setAdminResetBusy] = useState(false);
+  const [adminUsersOpen, setAdminUsersOpen] = useState(false);
   const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -1456,8 +1451,8 @@ async function handleDeleteForever() {
         setDeleteAcctOpen(false);
         return;
       }
-      if (adminResetOpen && !adminResetBusy) {
-        setAdminResetOpen(false);
+      if (adminUsersOpen) {
+        setAdminUsersOpen(false);
         return;
       }
       if (paletteOpen || accountOpen || membersDialog || wsMenu) {
@@ -1599,45 +1594,6 @@ async function handleDeleteForever() {
       setChangePwSuccess("Password updated. All other sessions have been signed out.");
     } finally {
       setChangePwBusy(false);
-    }
-  }
-
-  async function handleAdminResetSubmit() {
-    if (!client || adminResetBusy) return;
-    setAdminResetError(null);
-    setAdminResetSuccess(null);
-    const targetEmail = adminResetEmail.trim().toLowerCase();
-    if (!targetEmail) {
-      setAdminResetError("Enter the user's account email.");
-      return;
-    }
-    if (adminResetPw.length < 8) {
-      setAdminResetError("Use at least 8 characters for the new password.");
-      return;
-    }
-    if (adminResetPw.length > 128) {
-      setAdminResetError("Password cannot exceed 128 characters.");
-      return;
-    }
-    if (adminResetPw !== adminResetConfirm) {
-      setAdminResetError("Passwords do not match.");
-      return;
-    }
-    setAdminResetBusy(true);
-    try {
-      const { email: resetEmail, error } = await client.auth.adminResetPassword({
-        email: targetEmail,
-        newPassword: adminResetPw,
-      });
-      if (error) {
-        setAdminResetError(error.message);
-        return;
-      }
-      setAdminResetPw("");
-      setAdminResetConfirm("");
-      setAdminResetSuccess(`Password updated for ${resetEmail ?? targetEmail}. All their active sessions were signed out.`);
-    } finally {
-      setAdminResetBusy(false);
     }
   }
 
@@ -2280,15 +2236,10 @@ async function handleDeleteForever() {
                             type="button"
                             onClick={() => {
                               setAccountOpen(false);
-                              setAdminResetEmail("");
-                              setAdminResetPw("");
-                              setAdminResetConfirm("");
-                              setAdminResetError(null);
-                              setAdminResetSuccess(null);
-                              setAdminResetOpen(true);
+                              setAdminUsersOpen(true);
                             }}
                           >
-                            <UserRound aria-hidden="true" /> Reset user password…
+                            <UsersRound aria-hidden="true" /> Manage users…
                           </button>
                         ) : null}
                       </>
@@ -2581,71 +2532,13 @@ async function handleDeleteForever() {
         </div>
       ) : null}
 
-      {adminResetOpen ? (
-        <div
-          className="pin-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Reset user password"
-        >
-          <form
-            className="pin-dialog"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void handleAdminResetSubmit();
-            }}
-          >
-            <h2>Reset user password</h2>
-            <p>Set a new password for any registered account and sign out its existing sessions.</p>
-            <label className="sr-only" htmlFor="admin-reset-email">Account email</label>
-            <input
-              id="admin-reset-email"
-              type="email"
-              autoFocus
-              autoComplete="off"
-              placeholder="name@example.com"
-              value={adminResetEmail}
-              onChange={(event) => setAdminResetEmail(event.target.value)}
-            />
-            <label className="sr-only" htmlFor="admin-reset-pw">New password</label>
-            <input
-              id="admin-reset-pw"
-              type="password"
-              autoComplete="new-password"
-              minLength={8}
-              placeholder="New password (min 8 characters)"
-              value={adminResetPw}
-              onChange={(event) => setAdminResetPw(event.target.value)}
-            />
-            <label className="sr-only" htmlFor="admin-reset-confirm">Confirm new password</label>
-            <input
-              id="admin-reset-confirm"
-              type="password"
-              autoComplete="new-password"
-              minLength={8}
-              placeholder="Confirm new password"
-              value={adminResetConfirm}
-              onChange={(event) => setAdminResetConfirm(event.target.value)}
-            />
-            {adminResetError ? <p className="form-error" role="alert">{adminResetError}</p> : null}
-            {adminResetSuccess ? (
-              <p className="form-message form-success" role="status">{adminResetSuccess}</p>
-            ) : null}
-            <div className="pin-actions">
-              <button
-                type="button"
-                className="secondary-button"
-                disabled={adminResetBusy}
-                onClick={() => setAdminResetOpen(false)}
-              >
-                Close
-              </button>
-              <button type="submit" className="primary-button" disabled={adminResetBusy}>
-                {adminResetBusy ? "Resetting…" : "Reset password"}
-              </button>
-            </div>
-          </form>
-        </div>
+      {isSiteOwner && client && userId ? (
+        <AdminUsersModal
+          open={adminUsersOpen}
+          onClose={() => setAdminUsersOpen(false)}
+          client={client}
+          currentUserId={userId}
+        />
       ) : null}
     </main>
   );

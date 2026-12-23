@@ -1607,6 +1607,207 @@ button:disabled {
   opacity: 0.7;
 }
 
+/* ---------- site owner manage users ---------- */
+.admin-modal {
+  width: min(640px, calc(100vw - 28px));
+  max-height: min(84dvh, 760px);
+  display: flex;
+  flex-direction: column;
+}
+
+.admin-modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.admin-modal-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.admin-count-pill {
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: var(--surface-soft);
+  border: 1px solid var(--sheet-border);
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.admin-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.admin-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 32px;
+  padding: 0 10px;
+  font-size: 12px;
+}
+
+.admin-icon-btn svg {
+  width: 14px;
+  height: 14px;
+}
+
+.admin-modal-sub {
+  margin: 8px 0 12px !important;
+}
+
+.admin-create-box {
+  margin-bottom: 12px;
+  padding: 12px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 10px;
+  background: var(--surface-soft);
+}
+
+.admin-create-grid {
+  display: grid;
+  gap: 8px;
+}
+
+.admin-inline-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.admin-search-row {
+  position: relative;
+  display: flex;
+  align-items: center;
+  margin-bottom: 10px;
+}
+
+.admin-search-row svg {
+  position: absolute;
+  left: 11px;
+  width: 15px;
+  height: 15px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
+.admin-search-row input {
+  padding-left: 34px !important;
+}
+
+.admin-user-list {
+  margin: 6px 0 0;
+  padding: 0;
+  list-style: none;
+  overflow-y: auto;
+  border: 1px solid var(--sheet-border);
+  border-radius: 10px;
+  background: var(--surface);
+}
+
+.admin-user-empty {
+  padding: 20px 14px;
+  color: var(--muted);
+  font-size: 13px;
+  text-align: center;
+}
+
+.admin-user-row {
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.admin-user-row + .admin-user-row {
+  border-top: 1px solid var(--sheet-border);
+}
+
+.admin-user-main {
+  min-width: 0;
+}
+
+.admin-user-ident {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.admin-user-email {
+  font-size: 13.5px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+  color: var(--ink);
+}
+
+.admin-badge {
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+}
+
+.admin-badge.is-owner {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.admin-badge.is-you {
+  background: var(--surface-soft);
+  color: var(--muted);
+  border: 1px solid var(--sheet-border);
+}
+
+.admin-user-meta {
+  margin-top: 3px;
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.admin-user-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.admin-row-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 30px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+
+.admin-row-btn svg {
+  width: 13px;
+  height: 13px;
+}
+
+.admin-row-btn.is-danger:hover:not(:disabled) {
+  color: var(--negative);
+}
+
+.admin-inline-reset {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border: 1px solid var(--sheet-border);
+  border-radius: 8px;
+  background: var(--surface-soft);
+}
+
 
 /* ---------- share ---------- */
 .share-banner {

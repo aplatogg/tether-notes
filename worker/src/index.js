@@ -463,6 +463,36 @@ function buildSingleDetachStmt(env, whereSql, bindArgs, nowIso) {
   ).bind(nowIso, nowIso, nowIso, ...bindArgs);
 }
 
+async function deleteUserAccountData(env, targetUserId, targetEmail) {
+  const now = new Date().toISOString();
+  const detachStmt = buildSingleDetachStmt(
+    env,
+    "workspace_id IN (SELECT id FROM workspaces WHERE owner_id = ?)",
+    [targetUserId],
+    now,
+  );
+  await env.DB.batch([
+    env.DB.prepare(
+      `INSERT OR IGNORE INTO kv_delete_queue (path, created_at)
+       SELECT a.path, ? FROM note_attachments a
+       JOIN notes n ON n.id = a.note_id
+       WHERE n.user_id = ?`,
+    ).bind(now, targetUserId),
+    env.DB.prepare(
+      `UPDATE note_attachments
+       SET user_id = (SELECT user_id FROM notes WHERE notes.id = note_attachments.note_id)
+       WHERE user_id = ? AND note_id IN (SELECT id FROM notes WHERE user_id != ?)`,
+    ).bind(targetUserId, targetUserId),
+    env.DB.prepare("DELETE FROM workspace_invites WHERE email = ?").bind(
+      String(targetEmail || "").toLowerCase(),
+    ),
+    detachStmt,
+    env.DB.prepare("DELETE FROM workspaces WHERE owner_id = ?").bind(targetUserId),
+    env.DB.prepare("DELETE FROM users WHERE id = ?").bind(targetUserId),
+  ]);
+  await drainKvDeleteQueue(env, MAX_KV_DELETE_BATCH);
+}
+
 function createByteRangeStream(start, end) {
   let offset = 0;
   return new TransformStream({
@@ -1039,6 +1069,163 @@ export default {
         return json(request, { ok: true, email: target.email });
       }
 
+      if (request.method === "GET" && path === "/api/admin/users") {
+        if (!isSiteOwner(env, auth.user.id)) {
+          return errorJson(request, "Forbidden", 403);
+        }
+        const listRl = await checkD1RateLimit(env, "admin-users-list", auth.user.id, 120, 3600);
+        if (!listRl.allowed) {
+          return rateLimitJson(request, "Too many requests. Please wait.", listRl.retryAfter);
+        }
+        const nowIso = new Date().toISOString();
+        const res = await env.DB.prepare(
+          `SELECT
+             u.id,
+             u.email,
+             u.created_at,
+             (SELECT COUNT(*) FROM notes n WHERE n.user_id = u.id AND n.deleted_at IS NULL) AS note_count,
+             (SELECT COUNT(*) FROM workspace_members wm WHERE wm.user_id = u.id) AS workspace_count,
+             (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS active_sessions
+           FROM users u
+           ORDER BY u.created_at DESC`,
+        )
+          .bind(nowIso)
+          .all();
+        const users = (res.results || []).map((row) => ({
+          id: row.id,
+          email: row.email,
+          created_at: row.created_at,
+          note_count: Number(row.note_count || 0),
+          workspace_count: Number(row.workspace_count || 0),
+          active_sessions: Number(row.active_sessions || 0),
+          is_site_owner: isSiteOwner(env, row.id),
+        }));
+        return json(request, { users });
+      }
+
+      if (request.method === "POST" && path === "/api/admin/users") {
+        if (!isSiteOwner(env, auth.user.id)) {
+          return errorJson(request, "Forbidden", 403);
+        }
+        const createRl = await checkD1RateLimit(env, "admin-users-create", auth.user.id, 60, 3600);
+        if (!createRl.allowed) {
+          return rateLimitJson(request, "Too many create requests. Please wait.", createRl.retryAfter);
+        }
+        const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const email = String(parsed.data?.email || "").trim().toLowerCase();
+        const password = typeof parsed.data?.password === "string" ? parsed.data.password : "";
+        if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
+          return errorJson(request, "Valid email is required.", 400);
+        }
+        if (password.length < 8) {
+          return errorJson(request, "Use at least 8 characters for the password.", 400);
+        }
+        if (password.length > 128) {
+          return errorJson(request, "Password cannot exceed 128 characters.", 400);
+        }
+        const existing = await env.DB.prepare("SELECT id FROM users WHERE email = ?")
+          .bind(email)
+          .first();
+        if (existing) {
+          return errorJson(request, "An account with this email already exists.", 409);
+        }
+        const id = crypto.randomUUID();
+        const passwordHash = await hashPassword(password);
+        const nowIso = new Date().toISOString();
+        try {
+          await env.DB.prepare(
+            "INSERT INTO users (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)",
+          )
+            .bind(id, email, passwordHash, nowIso)
+            .run();
+        } catch (err) {
+          const msg = String(err?.message || err || "");
+          if (/unique|constraint/i.test(msg)) {
+            return errorJson(request, "An account with this email already exists.", 409);
+          }
+          throw err;
+        }
+        return json(
+          request,
+          {
+            ok: true,
+            user: {
+              id,
+              email,
+              created_at: nowIso,
+              note_count: 0,
+              workspace_count: 0,
+              active_sessions: 0,
+              is_site_owner: isSiteOwner(env, id),
+            },
+          },
+          201,
+        );
+      }
+
+      const adminRevokeMatch = path.match(/^\/api\/admin\/users\/([^/]+)\/revoke-sessions$/);
+      if (request.method === "POST" && adminRevokeMatch) {
+        if (!isSiteOwner(env, auth.user.id)) {
+          return errorJson(request, "Forbidden", 403);
+        }
+        const targetId = adminRevokeMatch[1];
+        if (!UUID_RE.test(targetId)) {
+          return errorJson(request, "Invalid user ID", 400);
+        }
+        const revokeRl = await checkD1RateLimit(env, "admin-users-revoke", auth.user.id, 60, 3600);
+        if (!revokeRl.allowed) {
+          return rateLimitJson(request, "Too many revoke requests. Please wait.", revokeRl.retryAfter);
+        }
+        const target = await env.DB.prepare("SELECT id FROM users WHERE id = ?")
+          .bind(targetId)
+          .first();
+        if (!target) {
+          return errorJson(request, "Account not found.", 404);
+        }
+        const delRes =
+          target.id === auth.user.id
+            ? await env.DB.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?")
+                .bind(target.id, auth.tokenHash)
+                .run()
+            : await env.DB.prepare("DELETE FROM sessions WHERE user_id = ?")
+                .bind(target.id)
+                .run();
+        return json(request, { ok: true, revoked: Number(delRes?.meta?.changes ?? 0) });
+      }
+
+      const adminDeleteMatch = path.match(/^\/api\/admin\/users\/([^/]+)$/);
+      if (request.method === "DELETE" && adminDeleteMatch) {
+        if (!isSiteOwner(env, auth.user.id)) {
+          return errorJson(request, "Forbidden", 403);
+        }
+        const targetId = adminDeleteMatch[1];
+        if (!UUID_RE.test(targetId)) {
+          return errorJson(request, "Invalid user ID", 400);
+        }
+        const delRl = await checkD1RateLimit(env, "admin-users-delete", auth.user.id, 30, 3600);
+        if (!delRl.allowed) {
+          return rateLimitJson(request, "Too many delete requests. Please wait.", delRl.retryAfter);
+        }
+        const target = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?")
+          .bind(targetId)
+          .first();
+        if (!target) {
+          return errorJson(request, "Account not found.", 404);
+        }
+        if (target.id === auth.user.id) {
+          return errorJson(request, "You cannot delete your own account from Manage users.", 400);
+        }
+        if (isSiteOwner(env, target.id)) {
+          return errorJson(request, "Site owner accounts cannot be deleted here.", 403);
+        }
+        await deleteUserAccountData(env, target.id, target.email);
+        return json(request, { ok: true, id: target.id, email: target.email });
+      }
+
       if (request.method === "DELETE" && path === "/api/auth/account") {
         const acctRl = await checkD1RateLimit(env, "account-delete", auth.user.id, 5, 3600);
         if (!acctRl.allowed) {
@@ -1063,33 +1250,7 @@ export default {
           return errorJson(request, "Invalid password.", 403);
         }
 
-        const now = new Date().toISOString();
-        const detachStmt = buildSingleDetachStmt(
-          env,
-          "workspace_id IN (SELECT id FROM workspaces WHERE owner_id = ?)",
-          [auth.user.id],
-          now,
-        );
-        await env.DB.batch([
-          env.DB.prepare(
-            `INSERT OR IGNORE INTO kv_delete_queue (path, created_at)
-             SELECT a.path, ? FROM note_attachments a
-             JOIN notes n ON n.id = a.note_id
-             WHERE n.user_id = ?`,
-          ).bind(now, auth.user.id),
-          env.DB.prepare(
-            `UPDATE note_attachments
-             SET user_id = (SELECT user_id FROM notes WHERE notes.id = note_attachments.note_id)
-             WHERE user_id = ? AND note_id IN (SELECT id FROM notes WHERE user_id != ?)`,
-          ).bind(auth.user.id, auth.user.id),
-          env.DB.prepare("DELETE FROM workspace_invites WHERE email = ?").bind(
-            auth.user.email.toLowerCase(),
-          ),
-          detachStmt,
-          env.DB.prepare("DELETE FROM workspaces WHERE owner_id = ?").bind(auth.user.id),
-          env.DB.prepare("DELETE FROM users WHERE id = ?").bind(auth.user.id),
-        ]);
-        await drainKvDeleteQueue(env, MAX_KV_DELETE_BATCH);
+        await deleteUserAccountData(env, auth.user.id, auth.user.email);
         return json(request, { ok: true });
       }
 

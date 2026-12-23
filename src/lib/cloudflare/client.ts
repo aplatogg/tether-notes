@@ -27,6 +27,16 @@ export interface CloudflareUser {
   is_site_owner?: boolean;
 }
 
+export interface AdminUserSummary {
+  id: string;
+  email: string;
+  created_at: string;
+  note_count: number;
+  workspace_count: number;
+  active_sessions: number;
+  is_site_owner: boolean;
+}
+
 export interface CloudflareSession {
   access_token: string;
   user: CloudflareUser;
@@ -489,6 +499,83 @@ export class CloudflareTetherClient {
         return {
           email: null,
           error: err instanceof Error ? err : new Error("Failed to reset user password."),
+        };
+      }
+    },
+
+    adminListUsers: async (): Promise<{
+      users: AdminUserSummary[];
+      error: Error | null;
+    }> => {
+      try {
+        const res = await this.request<{ users?: AdminUserSummary[] }>(
+          "/api/admin/users",
+          { method: "GET" },
+          true,
+        );
+        return { users: Array.isArray(res?.users) ? res.users : [], error: null };
+      } catch (err) {
+        return {
+          users: [],
+          error: err instanceof Error ? err : new Error("Failed to load users."),
+        };
+      }
+    },
+
+    adminCreateUser: async ({
+      email,
+      password,
+    }: {
+      email: string;
+      password: string;
+    }): Promise<{ user: AdminUserSummary | null; error: Error | null }> => {
+      try {
+        const res = await this.request<{ ok: boolean; user?: AdminUserSummary }>(
+          "/api/admin/users",
+          {
+            method: "POST",
+            body: JSON.stringify({ email, password }),
+          },
+          true,
+        );
+        return { user: res?.user ?? null, error: null };
+      } catch (err) {
+        return {
+          user: null,
+          error: err instanceof Error ? err : new Error("Failed to create user."),
+        };
+      }
+    },
+
+    adminRevokeUserSessions: async (
+      userId: string,
+    ): Promise<{ revoked: number; error: Error | null }> => {
+      try {
+        const res = await this.request<{ ok: boolean; revoked?: number }>(
+          `/api/admin/users/${encodeURIComponent(userId)}/revoke-sessions`,
+          { method: "POST" },
+          true,
+        );
+        return { revoked: Number(res?.revoked ?? 0), error: null };
+      } catch (err) {
+        return {
+          revoked: 0,
+          error: err instanceof Error ? err : new Error("Failed to revoke sessions."),
+        };
+      }
+    },
+
+    adminDeleteUser: async (userId: string): Promise<{ error: Error | null }> => {
+      try {
+        await this.request<{ ok: boolean }>(
+          `/api/admin/users/${encodeURIComponent(userId)}`,
+          { method: "DELETE" },
+          true,
+        );
+        return { error: null };
+      } catch (err) {
+        return {
+          error: err instanceof Error ? err : new Error("Failed to delete user."),
         };
       }
     },

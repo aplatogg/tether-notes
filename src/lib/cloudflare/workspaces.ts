@@ -58,12 +58,12 @@ export function clearCachedWorkspaces(userId: string | null): void {
 
 export function mergeDisplayWorkspaces(
   workspaces: readonly Workspace[],
-  notes: readonly { workspaceId?: string | null; deletedAt: string | null }[],
+  notes: readonly { workspaceId?: string | null; deletedAt: string | null; shared?: boolean }[],
 ): Workspace[] {
   const known = new Set(workspaces.map((ws) => ws.id));
   const fallbacks: Workspace[] = [];
   for (const note of notes) {
-    if (note.deletedAt !== null || !note.workspaceId || known.has(note.workspaceId)) {
+    if (note.deletedAt !== null || note.shared || !note.workspaceId || known.has(note.workspaceId)) {
       continue;
     }
     known.add(note.workspaceId);

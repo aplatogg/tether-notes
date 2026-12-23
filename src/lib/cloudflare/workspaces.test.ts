@@ -62,6 +62,7 @@ describe("workspace cache and fallback helpers", () => {
       { workspaceId: "ws-2", deletedAt: null },
       { workspaceId: "ws-2", deletedAt: null },
       { workspaceId: "ws-trashed", deletedAt: "2026-12-20T00:00:00Z" },
+      { workspaceId: "ws-shared-foreign", deletedAt: null, shared: true },
       { workspaceId: null, deletedAt: null },
     ]);
 

@@ -124,7 +124,7 @@ export function grantedRowToNote(value: unknown, currentUserId?: string): Note {
     lockHash: row.is_locked ? "locked" : null,
     reminderAt: row.reminder_at ?? null,
     folder: row.folder ?? "",
-    workspaceId: row.workspace_id ?? null,
+    workspaceId: null,
     deletedAt: row.deleted_at,
     createdAt: row.created_at,
     updatedAt: row.updated_at,

@@ -61,7 +61,7 @@ describe("Cloudflare sync adapter mappers", () => {
       is_locked: true,
       reminder_at: null,
       folder: "",
-      workspace_id: null,
+      workspace_id: "66666666-6666-4666-8666-666666666666",
       deleted_at: null,
       created_at: "2026-12-20T00:00:00.000Z",
       updated_at: "2026-12-20T00:00:00.000Z",
@@ -71,6 +71,7 @@ describe("Cloudflare sync adapter mappers", () => {
     expect(g.title).toBe("");
     expect(g.body).toBe("");
     expect(g.lockHash).toBe("locked");
+    expect(g.workspaceId).toBeNull();
 
     const combined = combinePulledNotes([own], [own, lockedGranted], uid, {
       ownerEmailByNote: new Map([[lockedGranted.id, "owner@example.com"]]),
