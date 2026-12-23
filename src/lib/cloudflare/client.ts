@@ -89,6 +89,18 @@ function writeStoredSession(session: CloudflareSession | null): boolean {
   }
 }
 
+export class CloudflareRequestError extends Error {
+  readonly status: number;
+  readonly payload: unknown;
+
+  constructor(message: string, status: number, payload: unknown) {
+    super(message);
+    this.name = "CloudflareRequestError";
+    this.status = status;
+    this.payload = payload;
+  }
+}
+
 export class CloudflareTetherClient {
   readonly isCloudflareClient = true;
   readonly baseUrl: string;
@@ -202,7 +214,11 @@ export class CloudflareTetherClient {
           this.emitAuth("SIGNED_OUT", null);
         }
       }
-      throw new Error(payload?.error || payload?.message || `Request failed (${res.status})`);
+      throw new CloudflareRequestError(
+        payload?.error || payload?.message || `Request failed (${res.status})`,
+        res.status,
+        payload,
+      );
     }
 
     if (res.status !== 204 && payload === null) {
@@ -354,6 +370,35 @@ export class CloudflareTetherClient {
         return { error: null };
       }
       return { error: remoteError };
+    },
+
+    changePassword: async ({
+      currentPassword,
+      newPassword,
+    }: {
+      currentPassword: string;
+      newPassword: string;
+    }): Promise<{ error: Error | null }> => {
+      try {
+        const res = await this.request<{ ok: boolean; session: CloudflareSession }>(
+          "/api/auth/change-password",
+          {
+            method: "POST",
+            body: JSON.stringify({ currentPassword, newPassword }),
+          },
+          true,
+        );
+        if (res?.session) {
+          this.setActiveSession(res.session);
+          this.verifiedSessionToken = res.session.access_token;
+          this.emitAuth("SIGNED_IN", res.session);
+        }
+        return { error: null };
+      } catch (err) {
+        return {
+          error: err instanceof Error ? err : new Error("Failed to change password."),
+        };
+      }
     },
   };
 }

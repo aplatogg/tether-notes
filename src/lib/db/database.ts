@@ -8,6 +8,8 @@ export interface OutboxMutation {
   userId: string | null;
   kind: MutationKind;
   payload: Note;
+  /** Last server updatedAt known before this mutation chain started (null = newly created locally). */
+  baseUpdatedAt?: string | null;
   operationId: string;
   attempts: number;
   createdAt: string;

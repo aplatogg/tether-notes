@@ -1,7 +1,12 @@
 import { z } from "zod";
-import type { CloudflareTetherClient } from "@/lib/cloudflare/client";
+import { CloudflareRequestError, type CloudflareTetherClient } from "@/lib/cloudflare/client";
 import type { Note } from "@/lib/notes/types";
-import type { SyncAdapter } from "@/lib/sync/engine";
+import type {
+  DeltaPullResult,
+  SyncAdapter,
+  SyncMutationOptions,
+  SyncMutationResult,
+} from "@/lib/sync/engine";
 
 const timestampSchema = z.iso.datetime({ offset: true });
 
@@ -202,12 +207,10 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
   const knownUpdatedAt = new Map<string, string>();
   let knownUserId: string | null = null;
   let hasPulledForUserId: string | null = null;
+  let lastPulledWsHash: string | null = null;
   let subGeneration = 0;
 
-  const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
-    const res = await client.request<CloudflarePullResponse>("/api/notes", {
-      method: "GET",
-    });
+  const mapPullResponse = (res: CloudflarePullResponse, userId: string): Note[] => {
     if (!res || !Array.isArray(res.ownRows) || !Array.isArray(res.grantedRows)) {
       throw new Error("Malformed notes pull response");
     }
@@ -219,7 +222,14 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
         (res.shareMeta?.groups ?? []).map((row) => [row.note_id, row.group_name.slice(0, 60)]),
       ),
     };
-    const notes = combinePulledNotes(res.ownRows, res.grantedRows, userId, meta);
+    return combinePulledNotes(res.ownRows, res.grantedRows, userId, meta);
+  };
+
+  const pullCloudflareNotes = async (userId: string): Promise<Note[]> => {
+    const res = await client.request<CloudflarePullResponse>("/api/notes", {
+      method: "GET",
+    });
+    const notes = mapPullResponse(res, userId);
     knownUserId = userId;
     hasPulledForUserId = userId;
     knownUpdatedAt.clear();
@@ -229,6 +239,44 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
     return notes;
   };
 
+  const pullCloudflareNotesByIds = async (
+    userId: string,
+    ids: readonly string[],
+  ): Promise<Note[]> => {
+    if (ids.length === 0) return [];
+    const out: Note[] = [];
+    const chunkSize = 80;
+    for (let i = 0; i < ids.length; i += chunkSize) {
+      const chunk = ids.slice(i, i + chunkSize);
+      const res = await client.request<CloudflarePullResponse>(
+        `/api/notes?ids=${encodeURIComponent(chunk.join(","))}`,
+        { method: "GET" },
+      );
+      out.push(...mapPullResponse(res, userId));
+    }
+    return out;
+  };
+
+  const extractConflictNote = (err: unknown, note: Note): SyncMutationResult | null => {
+    if (
+      err instanceof CloudflareRequestError &&
+      err.status === 409 &&
+      err.payload &&
+      typeof err.payload === "object"
+    ) {
+      const payload = err.payload as { conflict?: unknown; note?: unknown };
+      if (payload.conflict === true && payload.note && note.userId) {
+        const serverNote = remoteRowToNote(
+          sanitizePulledRow(payload.note),
+          knownUserId ?? note.userId,
+        );
+        knownUpdatedAt.set(serverNote.id, serverNote.updatedAt);
+        return { note: serverNote, conflict: true };
+      }
+    }
+    return null;
+  };
+
   return {
     managesOwnPolling: true,
 
@@ -236,36 +284,120 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
       return pullCloudflareNotes(userId);
     },
 
-    async upsert(note) {
-      const res = await client.request<{ note?: unknown }>(
-        `/api/notes/${encodeURIComponent(note.id)}`,
-        {
-          method: "PUT",
-          body: JSON.stringify(noteToRemoteRow(note)),
-        },
+    async pullDelta(userId, localVersions): Promise<DeltaPullResult> {
+      const digest = await client.request<CloudflareDigestResponse>("/api/notes/digest", {
+        method: "GET",
+      });
+      const digestEntries = digest.notes ?? [];
+      const allRemoteIds = new Set(digestEntries.map((item) => item.id));
+      const wsHashChanged = Boolean(
+        digest.wsHash && lastPulledWsHash !== null && digest.wsHash !== lastPulledWsHash,
       );
-      if (!res?.note) {
-        throw new Error("Server did not return saved note");
+
+      if (wsHashChanged || (localVersions.size === 0 && digestEntries.length > 0)) {
+        const notes = await pullCloudflareNotes(userId);
+        lastPulledWsHash = digest.wsHash ?? lastPulledWsHash;
+        return {
+          notes,
+          allRemoteIds: new Set(notes.map((n) => n.id)),
+          partial: false,
+        };
       }
-      if (note.userId) {
-        const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
-        knownUpdatedAt.set(saved.id, saved.updatedAt);
-        return saved;
+
+      const changedIds: string[] = [];
+      for (const item of digestEntries) {
+        if (localVersions.get(item.id) !== item.updated_at) {
+          changedIds.push(item.id);
+        }
+      }
+
+      knownUserId = userId;
+      hasPulledForUserId = userId;
+      lastPulledWsHash = digest.wsHash ?? lastPulledWsHash;
+
+      for (const id of Array.from(knownUpdatedAt.keys())) {
+        if (!allRemoteIds.has(id)) {
+          knownUpdatedAt.delete(id);
+        }
+      }
+      for (const item of digestEntries) {
+        knownUpdatedAt.set(item.id, item.updated_at);
+      }
+
+      if (changedIds.length === 0) {
+        return { notes: [], allRemoteIds, partial: true };
+      }
+
+      if (changedIds.length >= digestEntries.length) {
+        const notes = await pullCloudflareNotes(userId);
+        return {
+          notes,
+          allRemoteIds: new Set(notes.map((n) => n.id)),
+          partial: false,
+        };
+      }
+
+      const fetched = await pullCloudflareNotesByIds(userId, changedIds);
+      for (const n of fetched) {
+        knownUpdatedAt.set(n.id, n.updatedAt);
+      }
+      return { notes: fetched, allRemoteIds, partial: true };
+    },
+
+    async upsert(note, options?: SyncMutationOptions) {
+      const payload = {
+        ...noteToRemoteRow(note),
+        ...(options?.baseUpdatedAt !== undefined
+          ? { base_updated_at: options.baseUpdatedAt }
+          : {}),
+      };
+      try {
+        const res = await client.request<{ note?: unknown }>(
+          `/api/notes/${encodeURIComponent(note.id)}`,
+          {
+            method: "PUT",
+            body: JSON.stringify(payload),
+          },
+        );
+        if (!res?.note) {
+          throw new Error("Server did not return saved note");
+        }
+        if (note.userId) {
+          const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
+          knownUpdatedAt.set(saved.id, saved.updatedAt);
+          return saved;
+        }
+      } catch (err) {
+        const conflict = extractConflictNote(err, note);
+        if (conflict) return conflict;
+        throw err;
       }
     },
 
-    async softDelete(note) {
-      const res = await client.request<{ note?: unknown }>(
-        `/api/notes/${encodeURIComponent(note.id)}/soft-delete`,
-        {
-          method: "PATCH",
-          body: JSON.stringify(noteToRemoteRow(note)),
-        },
-      );
-      if (res?.note && note.userId) {
-        const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
-        knownUpdatedAt.set(saved.id, saved.updatedAt);
-        return saved;
+    async softDelete(note, options?: SyncMutationOptions) {
+      const payload = {
+        ...noteToRemoteRow(note),
+        ...(options?.baseUpdatedAt !== undefined
+          ? { base_updated_at: options.baseUpdatedAt }
+          : {}),
+      };
+      try {
+        const res = await client.request<{ note?: unknown }>(
+          `/api/notes/${encodeURIComponent(note.id)}/soft-delete`,
+          {
+            method: "PATCH",
+            body: JSON.stringify(payload),
+          },
+        );
+        if (res?.note && note.userId) {
+          const saved = remoteRowToNote(res.note, knownUserId ?? note.userId);
+          knownUpdatedAt.set(saved.id, saved.updatedAt);
+          return saved;
+        }
+      } catch (err) {
+        const conflict = extractConflictNote(err, note);
+        if (conflict) return conflict;
+        throw err;
       }
     },
 
@@ -336,29 +468,38 @@ export function createCloudflareSyncAdapter(client: CloudflareTetherClient): Syn
           consecutiveErrors = 0;
 
           const digestEntries = digest.notes ?? [];
-          let hasChanges = digestEntries.length !== knownUpdatedAt.size;
-          if (!hasChanges) {
-            for (const item of digestEntries) {
-              if (knownUpdatedAt.get(item.id) !== item.updated_at) {
-                hasChanges = true;
-                break;
-              }
+          const digestIds = new Set(digestEntries.map((item) => item.id));
+          const changedIds: string[] = [];
+          for (const item of digestEntries) {
+            if (knownUpdatedAt.get(item.id) !== item.updated_at) {
+              changedIds.push(item.id);
+            }
+          }
+          const deletedIds: string[] = [];
+          for (const prevId of knownUpdatedAt.keys()) {
+            if (!digestIds.has(prevId)) {
+              deletedIds.push(prevId);
             }
           }
 
-          if (hasChanges) {
-            const prevKnown = new Map(knownUpdatedAt);
-            const notes = await pullCloudflareNotes(userId);
-            if (stopped) return;
-            for (const n of notes) {
-              if (prevKnown.get(n.id) !== n.updatedAt) {
-                await onRemoteNote(n);
+          if (changedIds.length > 0 || deletedIds.length > 0) {
+            if (changedIds.length > 0) {
+              const prevKnown = new Map(knownUpdatedAt);
+              const fetched =
+                changedIds.length >= digestEntries.length
+                  ? await pullCloudflareNotes(userId)
+                  : await pullCloudflareNotesByIds(userId, changedIds);
+              if (stopped) return;
+              for (const n of fetched) {
+                knownUpdatedAt.set(n.id, n.updatedAt);
+                if (prevKnown.get(n.id) !== n.updatedAt) {
+                  await onRemoteNote(n);
+                }
               }
             }
-            for (const prevId of prevKnown.keys()) {
-              if (!knownUpdatedAt.has(prevId)) {
-                await onRemoteDelete?.(prevId);
-              }
+            for (const delId of deletedIds) {
+              knownUpdatedAt.delete(delId);
+              await onRemoteDelete?.(delId);
             }
           }
 

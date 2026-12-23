@@ -267,6 +267,27 @@ function sanitizeTags(raw) {
     .map((t) => t.slice(0, 50));
 }
 
+function isPlainObject(value) {
+  return Boolean(value && typeof value === "object" && !Array.isArray(value));
+}
+
+function noteContentMatches(existing, candidate) {
+  const existingTags = JSON.stringify(parseTags(existing.tags));
+  const candidateTags = JSON.stringify(candidate.tags);
+  return (
+    String(existing.title ?? "") === String(candidate.title ?? "") &&
+    String(existing.body ?? "") === String(candidate.body ?? "") &&
+    existingTags === candidateTags &&
+    Boolean(existing.is_pinned) === Boolean(candidate.is_pinned) &&
+    Boolean(existing.is_archived) === Boolean(candidate.is_archived) &&
+    (existing.lock_hash ?? null) === (candidate.lock_hash ?? null) &&
+    (existing.reminder_at ?? null) === (candidate.reminder_at ?? null) &&
+    String(existing.folder ?? "") === String(candidate.folder ?? "") &&
+    (existing.workspace_id ?? null) === (candidate.workspace_id ?? null) &&
+    (existing.deleted_at ?? null) === (candidate.deleted_at ?? null)
+  );
+}
+
 function isValidIsoTimestamp(value) {
   return typeof value === "string" && ISO_DATE_RE.test(value) && Number.isFinite(Date.parse(value));
 }
@@ -388,9 +409,11 @@ async function drainKvDeleteQueue(env, maxDeletes = MAX_KV_DELETE_BATCH) {
     if (settled[i]?.status === "fulfilled") succeeded.push(paths[i]);
   }
   if (succeeded.length > 0) {
-    await env.DB.batch(
-      succeeded.map((p) => env.DB.prepare("DELETE FROM kv_delete_queue WHERE path = ?").bind(p)),
-    ).catch(() => {});
+    const placeholders = succeeded.map(() => "?").join(", ");
+    await env.DB.prepare(`DELETE FROM kv_delete_queue WHERE path IN (${placeholders})`)
+      .bind(...succeeded)
+      .run()
+      .catch(() => {});
   }
 }
 
@@ -603,6 +626,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || (parsed.data !== null && !isPlainObject(parsed.data))) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const body = parsed.data;
         const email = String(body?.email || "").trim().toLowerCase();
         const password = String(body?.password || "");
@@ -651,6 +677,9 @@ export default {
 
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || (parsed.data !== null && !isPlainObject(parsed.data))) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const body = parsed.data;
         const email = String(body?.email || "").trim().toLowerCase();
         const password = String(body?.password || "");
@@ -692,6 +721,10 @@ export default {
       if (request.method === "POST" && path === "/api/auth/signout") {
         if (auth) {
           const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+          if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+          if (parsed.status === 400 || (parsed.data !== null && !isPlainObject(parsed.data))) {
+            return errorJson(request, "Invalid JSON payload", 400);
+          }
           const body = parsed.data;
           const scope = body?.scope;
           if (scope === "global") {
@@ -717,6 +750,63 @@ export default {
         return json(request, { user: auth.user });
       }
 
+      if (request.method === "POST" && path === "/api/auth/change-password") {
+        const cpRl = await checkD1RateLimit(env, "change-password", auth.user.id, 10, 3600);
+        if (!cpRl.allowed) {
+          return rateLimitJson(request, "Too many password change attempts. Please try again later.", cpRl.retryAfter);
+        }
+        const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const currentPassword =
+          typeof parsed.data.currentPassword === "string" ? parsed.data.currentPassword : "";
+        const newPassword =
+          typeof parsed.data.newPassword === "string" ? parsed.data.newPassword : "";
+        if (!currentPassword || currentPassword.length > 128) {
+          return errorJson(request, "Current password is required.", 400);
+        }
+        if (newPassword.length < 8) {
+          return errorJson(request, "Use at least 8 characters for your new password.", 400);
+        }
+        if (newPassword.length > 128) {
+          return errorJson(request, "Password cannot exceed 128 characters.", 400);
+        }
+        if (newPassword === currentPassword) {
+          return errorJson(request, "New password must be different from your current password.", 400);
+        }
+
+        const userRow = await env.DB.prepare("SELECT id, email, password_hash FROM users WHERE id = ?")
+          .bind(auth.user.id)
+          .first();
+        if (
+          !userRow ||
+          !userRow.password_hash.startsWith("pbkdf2:") ||
+          !(await verifyPassword(currentPassword, userRow.password_hash))
+        ) {
+          return errorJson(request, "Current password is incorrect.", 401);
+        }
+
+        const newHash = await hashPassword(newPassword);
+        const rawToken = toHex(crypto.getRandomValues(new Uint8Array(32)));
+        const tokenHash = await sha256Hex(rawToken);
+        const now = new Date();
+        const nowIso = now.toISOString();
+        const expiresAt = new Date(now.getTime() + SESSION_TTL_MS).toISOString();
+        await env.DB.batch([
+          env.DB.prepare("UPDATE users SET password_hash = ? WHERE id = ?").bind(newHash, userRow.id),
+          env.DB.prepare("DELETE FROM sessions WHERE user_id = ?").bind(userRow.id),
+          env.DB.prepare(
+            "INSERT INTO sessions (token_hash, user_id, expires_at, created_at) VALUES (?, ?, ?, ?)",
+          ).bind(tokenHash, userRow.id, expiresAt, nowIso),
+        ]);
+        return json(request, {
+          ok: true,
+          session: { access_token: rawToken, user: { id: userRow.id, email: userRow.email } },
+        });
+      }
+
       if (request.method === "DELETE" && path === "/api/auth/account") {
         const acctRl = await checkD1RateLimit(env, "account-delete", auth.user.id, 5, 3600);
         if (!acctRl.allowed) {
@@ -724,7 +814,10 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
-        const password = String(parsed.data?.password || "");
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
+        const password = typeof parsed.data.password === "string" ? parsed.data.password : "";
         const userRow = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
           .bind(auth.user.id)
           .first();
@@ -738,19 +831,7 @@ export default {
           return errorJson(request, "Invalid password.", 401);
         }
 
-        const atts = await env.DB.prepare(
-          `SELECT a.path FROM note_attachments a
-           JOIN notes n ON n.id = a.note_id
-           WHERE n.user_id = ?`,
-        )
-          .bind(auth.user.id)
-          .all();
         const now = new Date().toISOString();
-        const kvQueueStmts = enqueueKvDeleteStmts(
-          env,
-          (atts.results || []).map((a) => a.path),
-          now,
-        );
         const detachStmt = buildSingleDetachStmt(
           env,
           "workspace_id IN (SELECT id FROM workspaces WHERE owner_id = ?)",
@@ -758,7 +839,12 @@ export default {
           now,
         );
         await env.DB.batch([
-          ...kvQueueStmts,
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO kv_delete_queue (path, created_at)
+             SELECT a.path, ? FROM note_attachments a
+             JOIN notes n ON n.id = a.note_id
+             WHERE n.user_id = ?`,
+          ).bind(now, auth.user.id),
           env.DB.prepare(
             `UPDATE note_attachments
              SET user_id = (SELECT user_id FROM notes WHERE notes.id = note_attachments.note_id)
@@ -775,17 +861,16 @@ export default {
         return json(request, { ok: true });
       }
 
-      // Notes digest (lightweight poll check)
+      // Notes digest (lightweight poll check — indexed UNION avoids full-table SCAN)
       if (request.method === "GET" && path === "/api/notes/digest") {
         const ownDigest = await env.DB.prepare(
-          `SELECT n.id, n.updated_at FROM notes n
-           WHERE n.user_id = ?
-              OR (n.workspace_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM workspace_members wm
-                    WHERE wm.workspace_id = n.workspace_id AND wm.user_id = ?
-                  ))`,
+          `SELECT id, updated_at FROM notes WHERE user_id = ?1
+           UNION
+           SELECT n.id, n.updated_at FROM workspace_members wm
+           JOIN notes n ON n.workspace_id = wm.workspace_id
+           WHERE wm.user_id = ?1`,
         )
-          .bind(auth.user.id, auth.user.id)
+          .bind(auth.user.id)
           .all();
         const grantedDigest = await env.DB.prepare(
           `SELECT n.id, n.updated_at
@@ -857,33 +942,85 @@ export default {
         return json(request, { ok: true });
       }
 
-      // Notes sync
+      // Notes sync (indexed UNION or delta ?ids=...)
       if (request.method === "GET" && path === "/api/notes") {
-        const ownRes = await env.DB.prepare(
-          `SELECT n.* FROM notes n
-           WHERE n.user_id = ?
-              OR (n.workspace_id IS NOT NULL AND EXISTS (
-                    SELECT 1 FROM workspace_members wm
-                    WHERE wm.workspace_id = n.workspace_id AND wm.user_id = ?
-                  ))
-           ORDER BY n.updated_at ASC, n.id ASC`,
-        )
-          .bind(auth.user.id, auth.user.id)
-          .all();
+        let ownRes;
+        let grantedRes;
 
-        const grantedRes = await env.DB.prepare(
-          `SELECT n.id, n.user_id, n.title, n.body, n.tags, n.is_pinned, n.is_archived,
-                  n.lock_hash, n.reminder_at, n.folder, n.workspace_id, n.deleted_at,
-                  n.created_at, n.updated_at, u.email AS owner_email, g.group_name AS explicit_group,
-                  sa.group_name AS auto_group
-           FROM note_grants g
-           JOIN notes n ON n.id = g.note_id
-           JOIN users u ON u.id = n.user_id
-           LEFT JOIN share_autogroups sa ON sa.recipient_id = ? AND sa.owner_email = u.email
-           WHERE g.grantee_id = ? AND n.deleted_at IS NULL`,
-        )
-          .bind(auth.user.id, auth.user.id)
-          .all();
+        if (url.searchParams.has("ids")) {
+          const rawIds = (url.searchParams.get("ids") || "")
+            .split(",")
+            .map((s) => s.trim())
+            .filter((s) => UUID_RE.test(s));
+          const uniqueIds = Array.from(new Set(rawIds));
+          if (uniqueIds.length > 100) {
+            return errorJson(request, "Too many note IDs requested (max 100)", 400);
+          }
+          if (uniqueIds.length === 0) {
+            return json(request, {
+              ownRows: [],
+              grantedRows: [],
+              shareMeta: { owners: [], groups: [] },
+            });
+          }
+          const placeholders = uniqueIds.map(() => "?").join(", ");
+          ownRes = await env.DB.prepare(
+            `SELECT n.* FROM notes n
+             WHERE n.id IN (${placeholders})
+               AND (
+                 n.user_id = ?
+                 OR (n.workspace_id IS NOT NULL AND EXISTS (
+                       SELECT 1 FROM workspace_members wm
+                       WHERE wm.workspace_id = n.workspace_id AND wm.user_id = ?
+                     ))
+               )
+             ORDER BY n.updated_at ASC, n.id ASC`,
+          )
+            .bind(...uniqueIds, auth.user.id, auth.user.id)
+            .all();
+
+          grantedRes = await env.DB.prepare(
+            `SELECT n.id, n.user_id, n.title, n.body, n.tags, n.is_pinned, n.is_archived,
+                    n.lock_hash, n.reminder_at, n.folder, n.workspace_id, n.deleted_at,
+                    n.created_at, n.updated_at, u.email AS owner_email, g.group_name AS explicit_group,
+                    sa.group_name AS auto_group
+             FROM note_grants g
+             JOIN notes n ON n.id = g.note_id
+             JOIN users u ON u.id = n.user_id
+             LEFT JOIN share_autogroups sa ON sa.recipient_id = ? AND sa.owner_email = u.email
+             WHERE g.grantee_id = ? AND n.deleted_at IS NULL AND g.note_id IN (${placeholders})`,
+          )
+            .bind(auth.user.id, auth.user.id, ...uniqueIds)
+            .all();
+        } else {
+          ownRes = await env.DB.prepare(
+            `SELECT n.* FROM notes n
+             WHERE n.id IN (
+               SELECT id FROM notes WHERE user_id = ?1
+               UNION
+               SELECT n2.id FROM workspace_members wm
+               JOIN notes n2 ON n2.workspace_id = wm.workspace_id
+               WHERE wm.user_id = ?1
+             )
+             ORDER BY n.updated_at ASC, n.id ASC`,
+          )
+            .bind(auth.user.id)
+            .all();
+
+          grantedRes = await env.DB.prepare(
+            `SELECT n.id, n.user_id, n.title, n.body, n.tags, n.is_pinned, n.is_archived,
+                    n.lock_hash, n.reminder_at, n.folder, n.workspace_id, n.deleted_at,
+                    n.created_at, n.updated_at, u.email AS owner_email, g.group_name AS explicit_group,
+                    sa.group_name AS auto_group
+             FROM note_grants g
+             JOIN notes n ON n.id = g.note_id
+             JOIN users u ON u.id = n.user_id
+             LEFT JOIN share_autogroups sa ON sa.recipient_id = ? AND sa.owner_email = u.email
+             WHERE g.grantee_id = ? AND n.deleted_at IS NULL`,
+          )
+            .bind(auth.user.id, auth.user.id)
+            .all();
+        }
 
         const ownRows = (ownRes.results || []).map(serializeNoteRow);
         const grantedRows = [];
@@ -927,13 +1064,26 @@ export default {
         const parsed = await readBoundedJson(request, MAX_JSON_NOTE_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload exceeds D1 size limit", 413);
         const row = parsed.data;
-        if (!row || row.id !== noteId) return errorJson(request, "Invalid note payload", 400);
+        if (parsed.status === 400 || !isPlainObject(row) || row.id !== noteId) {
+          return errorJson(request, "Invalid note payload", 400);
+        }
 
         const createdAt = canonicalIso(row.created_at, { clampFutureMs: 60_000 });
         const updatedAt = canonicalIso(row.updated_at, { clampFutureMs: 60_000 });
         if (!createdAt || !updatedAt) {
           return errorJson(request, "Invalid note timestamps", 400);
         }
+        const hasBaseVersion = Object.prototype.hasOwnProperty.call(row, "base_updated_at");
+        let baseUpdatedAtRaw = null;
+        let baseUpdatedAtCanon = null;
+        if (hasBaseVersion && row.base_updated_at !== null && row.base_updated_at !== undefined) {
+          baseUpdatedAtCanon = canonicalIso(row.base_updated_at);
+          if (!baseUpdatedAtCanon) {
+            return errorJson(request, "Invalid base_updated_at timestamp", 400);
+          }
+          baseUpdatedAtRaw = row.base_updated_at;
+        }
+
         const reminderAt =
           row.reminder_at !== null && row.reminder_at !== undefined
             ? canonicalIso(row.reminder_at)
@@ -967,6 +1117,13 @@ export default {
           return errorJson(request, "Not a member of target workspace", 403);
         }
 
+        const normTitle = String(row.title ?? "").slice(0, 500);
+        const normTags = sanitizeTags(row.tags);
+        const normTagsJson = JSON.stringify(normTags);
+        const normFolder = String(row.folder ?? "").slice(0, 60);
+        const normPinned = row.is_pinned ? 1 : 0;
+        const normArchived = row.is_archived ? 1 : 0;
+
         let existing = await env.DB.prepare(
           "SELECT id, user_id, workspace_id, lock_hash FROM notes WHERE id = ?",
         )
@@ -986,14 +1143,14 @@ export default {
             .bind(
               noteId,
               auth.user.id,
-              String(row.title ?? "").slice(0, 500),
+              normTitle,
               bodyStr,
-              JSON.stringify(sanitizeTags(row.tags)),
-              row.is_pinned ? 1 : 0,
-              row.is_archived ? 1 : 0,
+              normTagsJson,
+              normPinned,
+              normArchived,
               lockHash,
               reminderAt,
-              String(row.folder ?? "").slice(0, 60),
+              normFolder,
               targetWs,
               deletedAt,
               createdAt,
@@ -1031,6 +1188,110 @@ export default {
           return errorJson(request, "Only the note owner can lock or move this note", 403);
         }
 
+        if (hasBaseVersion) {
+          let writeUpdatedAt = updatedAt;
+          if (baseUpdatedAtCanon && Date.parse(writeUpdatedAt) <= Date.parse(baseUpdatedAtCanon)) {
+            writeUpdatedAt = new Date(Date.parse(baseUpdatedAtCanon) + 1).toISOString();
+          }
+          let updatedChanges = 0;
+          if (baseUpdatedAtRaw !== null) {
+            if (isOwner) {
+              const res = await env.DB.prepare(
+                `UPDATE notes SET
+                   title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
+                   lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
+                   deleted_at = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ? AND (updated_at = ? OR updated_at = ?)`,
+              )
+                .bind(
+                  normTitle,
+                  bodyStr,
+                  normTagsJson,
+                  normPinned,
+                  normArchived,
+                  lockHash,
+                  reminderAt,
+                  normFolder,
+                  targetWs,
+                  deletedAt,
+                  writeUpdatedAt,
+                  noteId,
+                  auth.user.id,
+                  baseUpdatedAtRaw,
+                  baseUpdatedAtCanon,
+                )
+                .run();
+              updatedChanges = Number(res?.meta?.changes ?? 0);
+            } else {
+              const res = await env.DB.prepare(
+                `UPDATE notes SET
+                   title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
+                   reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
+                 WHERE id = ? AND (updated_at = ? OR updated_at = ?)
+                   AND lock_hash IS NULL
+                   AND workspace_id = ?
+                   AND EXISTS (
+                     SELECT 1 FROM workspace_members
+                     WHERE workspace_id = notes.workspace_id AND user_id = ?
+                   )`,
+              )
+                .bind(
+                  normTitle,
+                  bodyStr,
+                  normTagsJson,
+                  normPinned,
+                  normArchived,
+                  reminderAt,
+                  normFolder,
+                  deletedAt,
+                  writeUpdatedAt,
+                  noteId,
+                  baseUpdatedAtRaw,
+                  baseUpdatedAtCanon,
+                  existing.workspace_id,
+                  auth.user.id,
+                )
+                .run();
+              updatedChanges = Number(res?.meta?.changes ?? 0);
+            }
+          }
+
+          const postPerm = await canReadNote(env, noteId, auth.user.id);
+          if (!postPerm.note) return errorJson(request, "Note not found", 404);
+          if (!postPerm.canEdit) return errorJson(request, "You cannot edit this note", 403);
+          const current = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
+          if (!current) return errorJson(request, "Note not found", 404);
+
+          if (updatedChanges === 1) {
+            return json(request, { note: serializeNoteRow(current) });
+          }
+
+          const incomingCandidate = {
+            title: normTitle,
+            body: bodyStr,
+            tags: normTags,
+            is_pinned: normPinned,
+            is_archived: normArchived,
+            lock_hash: lockHash,
+            reminder_at: reminderAt,
+            folder: normFolder,
+            workspace_id: targetWs,
+            deleted_at: deletedAt,
+          };
+          if (noteContentMatches(current, incomingCandidate) || current.updated_at === updatedAt) {
+            return json(request, { note: serializeNoteRow(current) });
+          }
+          return json(
+            request,
+            {
+              error: "Conflict: note was modified on another device",
+              conflict: true,
+              note: serializeNoteRow(current),
+            },
+            409,
+          );
+        }
+
         if (isOwner) {
           await env.DB.prepare(
             `UPDATE notes SET
@@ -1040,14 +1301,14 @@ export default {
              WHERE id = ? AND user_id = ? AND updated_at <= ?`,
           )
             .bind(
-              String(row.title ?? "").slice(0, 500),
+              normTitle,
               bodyStr,
-              JSON.stringify(sanitizeTags(row.tags)),
-              row.is_pinned ? 1 : 0,
-              row.is_archived ? 1 : 0,
+              normTagsJson,
+              normPinned,
+              normArchived,
               lockHash,
               reminderAt,
-              String(row.folder ?? "").slice(0, 60),
+              normFolder,
               targetWs,
               deletedAt,
               updatedAt,
@@ -1070,13 +1331,13 @@ export default {
                )`,
           )
             .bind(
-              String(row.title ?? "").slice(0, 500),
+              normTitle,
               bodyStr,
-              JSON.stringify(sanitizeTags(row.tags)),
-              row.is_pinned ? 1 : 0,
-              row.is_archived ? 1 : 0,
+              normTagsJson,
+              normPinned,
+              normArchived,
               reminderAt,
-              String(row.folder ?? "").slice(0, 60),
+              normFolder,
               deletedAt,
               updatedAt,
               noteId,
@@ -1101,12 +1362,27 @@ export default {
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
         const parsed = await readBoundedJson(request, MAX_JSON_NOTE_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload exceeds D1 size limit", 413);
+        if (parsed.status === 400 || (parsed.data !== null && !isPlainObject(parsed.data))) {
+          return errorJson(request, "Invalid note payload", 400);
+        }
         const row = parsed.data;
         if (row && row.id !== undefined && row.id !== noteId) {
           return errorJson(request, "Invalid note payload", 400);
         }
         if (row && row.deleted_at === null) {
           return errorJson(request, "Use PUT to restore a note", 400);
+        }
+        const hasBaseVersion = Boolean(
+          row && Object.prototype.hasOwnProperty.call(row, "base_updated_at"),
+        );
+        let baseUpdatedAtRaw = null;
+        let baseUpdatedAtCanon = null;
+        if (hasBaseVersion && row.base_updated_at !== null && row.base_updated_at !== undefined) {
+          baseUpdatedAtCanon = canonicalIso(row.base_updated_at);
+          if (!baseUpdatedAtCanon) {
+            return errorJson(request, "Invalid base_updated_at timestamp", 400);
+          }
+          baseUpdatedAtRaw = row.base_updated_at;
         }
         let existing = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
         const now = new Date().toISOString();
@@ -1242,6 +1518,117 @@ export default {
           }
         }
 
+        const normTitle = row?.title !== undefined ? String(row.title).slice(0, 500) : existing.title;
+        const normTags = row?.tags !== undefined ? sanitizeTags(row.tags) : parseTags(existing.tags);
+        const normTagsJson = JSON.stringify(normTags);
+        const normPinned = row?.is_pinned !== undefined ? (row.is_pinned ? 1 : 0) : existing.is_pinned;
+        const normArchived = row?.is_archived !== undefined ? (row.is_archived ? 1 : 0) : existing.is_archived;
+        const normFolder = row?.folder !== undefined ? String(row.folder).slice(0, 60) : existing.folder;
+
+        if (hasBaseVersion) {
+          let writeUpdatedAt = updatedAt;
+          if (baseUpdatedAtCanon && Date.parse(writeUpdatedAt) <= Date.parse(baseUpdatedAtCanon)) {
+            writeUpdatedAt = new Date(Date.parse(baseUpdatedAtCanon) + 1).toISOString();
+          }
+          let updatedChanges = 0;
+          if (baseUpdatedAtRaw !== null) {
+            if (isOwner) {
+              const res = await env.DB.prepare(
+                `UPDATE notes SET
+                   title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
+                   lock_hash = ?, reminder_at = ?, folder = ?, workspace_id = ?,
+                   deleted_at = ?, updated_at = ?
+                 WHERE id = ? AND user_id = ? AND (updated_at = ? OR updated_at = ?)`,
+              )
+                .bind(
+                  normTitle,
+                  bodyStr,
+                  normTagsJson,
+                  normPinned,
+                  normArchived,
+                  nextLockHash,
+                  reminderAt,
+                  normFolder,
+                  targetWs,
+                  deletedAt,
+                  writeUpdatedAt,
+                  noteId,
+                  auth.user.id,
+                  baseUpdatedAtRaw,
+                  baseUpdatedAtCanon,
+                )
+                .run();
+              updatedChanges = Number(res?.meta?.changes ?? 0);
+            } else {
+              const res = await env.DB.prepare(
+                `UPDATE notes SET
+                   title = ?, body = ?, tags = ?, is_pinned = ?, is_archived = ?,
+                   reminder_at = ?, folder = ?, deleted_at = ?, updated_at = ?
+                 WHERE id = ? AND (updated_at = ? OR updated_at = ?)
+                   AND lock_hash IS NULL
+                   AND workspace_id = ?
+                   AND EXISTS (
+                     SELECT 1 FROM workspace_members
+                     WHERE workspace_id = notes.workspace_id AND user_id = ?
+                   )`,
+              )
+                .bind(
+                  normTitle,
+                  bodyStr,
+                  normTagsJson,
+                  normPinned,
+                  normArchived,
+                  reminderAt,
+                  normFolder,
+                  deletedAt,
+                  writeUpdatedAt,
+                  noteId,
+                  baseUpdatedAtRaw,
+                  baseUpdatedAtCanon,
+                  existing.workspace_id,
+                  auth.user.id,
+                )
+                .run();
+              updatedChanges = Number(res?.meta?.changes ?? 0);
+            }
+          }
+
+          const postPerm = await canReadNote(env, noteId, auth.user.id);
+          if (!postPerm.note) return errorJson(request, "Note not found", 404);
+          if (!postPerm.canEdit) return errorJson(request, "You cannot delete this note", 403);
+          const current = await env.DB.prepare("SELECT * FROM notes WHERE id = ?").bind(noteId).first();
+          if (!current) return errorJson(request, "Note not found", 404);
+
+          if (updatedChanges === 1) {
+            return json(request, { note: serializeNoteRow(current) });
+          }
+
+          const incomingCandidate = {
+            title: normTitle,
+            body: bodyStr,
+            tags: normTags,
+            is_pinned: normPinned,
+            is_archived: normArchived,
+            lock_hash: nextLockHash,
+            reminder_at: reminderAt,
+            folder: normFolder,
+            workspace_id: targetWs,
+            deleted_at: deletedAt,
+          };
+          if (current.deleted_at !== null || noteContentMatches(current, incomingCandidate)) {
+            return json(request, { note: serializeNoteRow(current) });
+          }
+          return json(
+            request,
+            {
+              error: "Conflict: note was modified on another device",
+              conflict: true,
+              note: serializeNoteRow(current),
+            },
+            409,
+          );
+        }
+
         if (isOwner) {
           await env.DB.prepare(
             `UPDATE notes SET
@@ -1251,14 +1638,14 @@ export default {
              WHERE id = ? AND user_id = ? AND updated_at <= ?`,
           )
             .bind(
-              row?.title !== undefined ? String(row.title).slice(0, 500) : existing.title,
+              normTitle,
               bodyStr,
-              row?.tags !== undefined ? JSON.stringify(sanitizeTags(row.tags)) : existing.tags,
-              row?.is_pinned !== undefined ? (row.is_pinned ? 1 : 0) : existing.is_pinned,
-              row?.is_archived !== undefined ? (row.is_archived ? 1 : 0) : existing.is_archived,
+              normTagsJson,
+              normPinned,
+              normArchived,
               nextLockHash,
               reminderAt,
-              row?.folder !== undefined ? String(row.folder).slice(0, 60) : existing.folder,
+              normFolder,
               targetWs,
               deletedAt,
               updatedAt,
@@ -1281,13 +1668,13 @@ export default {
                )`,
           )
             .bind(
-              row?.title !== undefined ? String(row.title).slice(0, 500) : existing.title,
+              normTitle,
               bodyStr,
-              row?.tags !== undefined ? JSON.stringify(sanitizeTags(row.tags)) : existing.tags,
-              row?.is_pinned !== undefined ? (row.is_pinned ? 1 : 0) : existing.is_pinned,
-              row?.is_archived !== undefined ? (row.is_archived ? 1 : 0) : existing.is_archived,
+              normTagsJson,
+              normPinned,
+              normArchived,
               reminderAt,
-              row?.folder !== undefined ? String(row.folder).slice(0, 60) : existing.folder,
+              normFolder,
               deletedAt,
               updatedAt,
               noteId,
@@ -1320,27 +1707,29 @@ export default {
         if (onlyTrashed && existing.deleted_at === null) {
           return json(request, { ok: false, skipped: "not-trashed" }, 409);
         }
-        const atts = await env.DB.prepare("SELECT path FROM note_attachments WHERE note_id = ?")
-          .bind(noteId)
-          .all();
+        const now = new Date().toISOString();
+        const trashedFilter = onlyTrashed ? " AND n.deleted_at IS NOT NULL" : "";
         const delSql = onlyTrashed
           ? "DELETE FROM notes WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL"
           : "DELETE FROM notes WHERE id = ? AND user_id = ?";
-        const delRes = await env.DB.prepare(delSql).bind(noteId, auth.user.id).run();
-        if (Number(delRes?.meta?.changes ?? 0) === 0) {
+        const batchRes = await env.DB.batch([
+          env.DB.prepare(
+            `INSERT OR IGNORE INTO kv_delete_queue (path, created_at)
+             SELECT a.path, ? FROM note_attachments a
+             JOIN notes n ON n.id = a.note_id
+             WHERE a.note_id = ? AND n.user_id = ?${trashedFilter}`,
+          ).bind(now, noteId, auth.user.id),
+          env.DB.prepare(delSql).bind(noteId, auth.user.id),
+        ]);
+        const queuedCount = Number(batchRes[0]?.meta?.changes ?? 0);
+        const delCount = Number(batchRes[1]?.meta?.changes ?? 0);
+        if (delCount === 0) {
           if (onlyTrashed) {
             return json(request, { ok: false, skipped: "not-trashed" }, 409);
           }
           return json(request, { ok: true });
         }
-        const now = new Date().toISOString();
-        const queueStmts = enqueueKvDeleteStmts(
-          env,
-          (atts.results || []).map((a) => a.path),
-          now,
-        );
-        if (queueStmts.length > 0) {
-          await env.DB.batch(queueStmts);
+        if (queuedCount > 0) {
           await drainKvDeleteQueue(env, MAX_KV_DELETE_BATCH);
         }
         return json(request, { ok: true });
@@ -1367,6 +1756,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const name = String(parsed.data?.name || "").trim().slice(0, 80);
         if (!name) return errorJson(request, "Workspace name is required", 400);
         const id = crypto.randomUUID();
@@ -1390,6 +1782,9 @@ export default {
         if (role !== "owner") return errorJson(request, "Only the workspace owner can rename it", 403);
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const name = String(parsed.data?.name || "").trim().slice(0, 80);
         if (!name) return errorJson(request, "Workspace name is required", 400);
         await env.DB.prepare("UPDATE workspaces SET name = ? WHERE id = ?").bind(name, wsId).run();
@@ -1440,6 +1835,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const email = String(parsed.data?.email || "").trim().toLowerCase();
         if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
           return errorJson(request, "Valid email is required", 400);
@@ -1649,6 +2047,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const email = String(parsed.data?.email || "").trim().toLowerCase();
         if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
           return errorJson(request, "Valid email is required", 400);
@@ -1688,6 +2089,9 @@ export default {
         if (!UUID_RE.test(noteId)) return errorJson(request, "Invalid note ID", 400);
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const group = String(parsed.data?.group || "").trim().slice(0, 60);
         await env.DB.prepare(
           "UPDATE note_grants SET group_name = ? WHERE note_id = ? AND grantee_id = ?",
@@ -1704,6 +2108,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const ownerEmail = String(parsed.data?.ownerEmail || "").trim().toLowerCase();
         const group = String(parsed.data?.group || "").trim().slice(0, 60);
         if (!ownerEmail || ownerEmail.length > 254 || !EMAIL_RE.test(ownerEmail)) {
@@ -1936,6 +2343,9 @@ export default {
         }
         const parsed = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
         if (parsed.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsed.status === 400 || !isPlainObject(parsed.data)) {
+          return errorJson(request, "Invalid JSON payload", 400);
+        }
         const body = parsed.data;
         const attPath = String(body?.path || "");
         const rawExp = Number(body?.expiresSeconds);

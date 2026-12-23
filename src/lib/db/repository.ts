@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { compareIsoTimestamps, sortNotes } from "../notes/model";
+import { isEncryptedBody } from "../notes/lock";
 import type { Note } from "../notes/types";
 import {
   fromStoredNote,
@@ -75,6 +76,55 @@ export interface ClearUserDataResult {
 }
 
 export type RemoteMergeResult = "applied" | "ignored-older" | "ignored-pending";
+
+export interface LockedConflictCopy {
+  conflictId: string;
+  /** Original noteId — MUST stay equal to the original ID so enc:v2 AES-GCM AAD decrypts cleanly. */
+  id: string;
+  userId: string | null;
+  title: string;
+  body: string;
+  lockHash: string | null;
+  updatedAt: string;
+  savedAt: string;
+}
+
+export interface ConflictResolutionResult {
+  outcome: "skipped" | "identical" | "created-copy" | "saved-locked-copy";
+  conflictNote?: Note;
+  lockedConflict?: LockedConflictCopy;
+}
+
+const LOCKED_CONFLICT_PREFIX = "locked-conflicts:";
+
+function lockedConflictKey(noteId: string): string {
+  return `${LOCKED_CONFLICT_PREFIX}${noteId}`;
+}
+
+function sameNoteContent(a: Note, b: Note): boolean {
+  return (
+    a.title === b.title &&
+    a.body === b.body &&
+    JSON.stringify(a.tags) === JSON.stringify(b.tags) &&
+    a.isPinned === b.isPinned &&
+    a.isArchived === b.isArchived &&
+    (a.lockHash ?? null) === (b.lockHash ?? null) &&
+    (a.reminderAt ?? null) === (b.reminderAt ?? null) &&
+    (a.folder ?? "") === (b.folder ?? "") &&
+    (a.workspaceId ?? null) === (b.workspaceId ?? null) &&
+    (a.deletedAt ?? null) === (b.deletedAt ?? null)
+  );
+}
+
+function sameNoteBodyMetadata(a: Note, b: Note): boolean {
+  return (
+    a.title === b.title &&
+    a.body === b.body &&
+    JSON.stringify(a.tags) === JSON.stringify(b.tags) &&
+    (a.folder ?? "") === (b.folder ?? "") &&
+    (a.lockHash ?? null) === (b.lockHash ?? null)
+  );
+}
 
 function withoutSyncError(note: Note): Note {
   const cleanNote = { ...note };
@@ -180,6 +230,12 @@ export class NotesRepository {
         await this.assertNotShared(input.id);
         const existingNote = await this.database.notes.get(input.id);
         const existingMutation = await this.database.outbox.get(input.id);
+        const baseUpdatedAt =
+          existingMutation !== undefined
+            ? (existingMutation.baseUpdatedAt ?? null)
+            : existingNote && existingNote.syncStatus === "synced"
+              ? existingNote.updatedAt
+              : null;
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
         const saved = parseNote({
           ...withoutSyncError(input),
@@ -196,6 +252,7 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "upsert",
           payload: saved,
+          baseUpdatedAt,
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -224,6 +281,12 @@ export class NotesRepository {
         await this.assertNotShared(input.id);
         const existingNote = await this.database.notes.get(input.id);
         const existingMutation = await this.database.outbox.get(input.id);
+        const baseUpdatedAt =
+          existingMutation !== undefined
+            ? (existingMutation.baseUpdatedAt ?? null)
+            : existingNote && existingNote.syncStatus === "synced"
+              ? existingNote.updatedAt
+              : null;
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote?.updatedAt);
         const saved = parseNote({
           ...withoutSyncError(input),
@@ -240,6 +303,7 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: saved.deletedAt ? "delete" : "upsert",
           payload: saved,
+          baseUpdatedAt,
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -271,6 +335,12 @@ export class NotesRepository {
         }
 
         const existingMutation = await this.database.outbox.get(id);
+        const baseUpdatedAt =
+          existingMutation !== undefined
+            ? (existingMutation.baseUpdatedAt ?? null)
+            : existingNote.syncStatus === "synced"
+              ? existingNote.updatedAt
+              : null;
         const base = withoutSyncError(parseNote(fromStoredNote(existingNote)));
         const nextUpdatedAt = advanceIfBehind(timestamp, existingNote.updatedAt);
         const saved = parseNote({
@@ -287,6 +357,7 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (saved.sharedFor ?? saved.userId),
           kind: "delete",
           payload: saved,
+          baseUpdatedAt,
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -450,10 +521,17 @@ export class NotesRepository {
   async hardDelete(noteId: string): Promise<void> {
     const id = z.string().min(1).parse(noteId);
 
-    await this.database.transaction("rw", this.database.notes, this.database.outbox, async () => {
-      await this.database.notes.delete(id);
-      await this.database.outbox.delete(id);
-    });
+    await this.database.transaction(
+      "rw",
+      this.database.notes,
+      this.database.outbox,
+      this.database.metadata,
+      async () => {
+        await this.database.notes.delete(id);
+        await this.database.outbox.delete(id);
+        await this.database.metadata.delete(lockedConflictKey(id));
+      },
+    );
   }
 
   /** Restores a trashed note by clearing deleted_at and queueing the change. */
@@ -472,6 +550,12 @@ export class NotesRepository {
         if (!existing) throw new Error(`Note not found: ${id}`);
 
         const existingMutation = await this.database.outbox.get(id);
+        const baseUpdatedAt =
+          existingMutation !== undefined
+            ? (existingMutation.baseUpdatedAt ?? null)
+            : existing.syncStatus === "synced"
+              ? existing.updatedAt
+              : null;
         const base = withoutSyncError(parseNote(fromStoredNote(existing)));
         const nextUpdatedAt = advanceIfBehind(timestamp, existing.updatedAt);
         const restored = parseNote({
@@ -488,6 +572,7 @@ export class NotesRepository {
           userId: actorUserId !== undefined ? actorUserId : (restored.sharedFor ?? restored.userId),
           kind: "upsert",
           payload: restored,
+          baseUpdatedAt,
           operationId,
           attempts: 0,
           createdAt: existingMutation?.createdAt ?? nextUpdatedAt,
@@ -604,6 +689,131 @@ export class NotesRepository {
     );
   }
 
+  async listLockedConflictCopies(noteId: string): Promise<LockedConflictCopy[]> {
+    const record = await this.database.metadata.get(lockedConflictKey(z.string().min(1).parse(noteId)));
+    return Array.isArray(record?.value) ? (record.value as LockedConflictCopy[]) : [];
+  }
+
+  async dismissLockedConflictCopy(noteId: string, conflictId: string): Promise<void> {
+    const key = lockedConflictKey(z.string().min(1).parse(noteId));
+    await this.database.transaction("rw", this.database.metadata, async () => {
+      const record = await this.database.metadata.get(key);
+      const list = Array.isArray(record?.value) ? (record.value as LockedConflictCopy[]) : [];
+      const next = list.filter((item) => item.conflictId !== conflictId);
+      if (next.length === 0) {
+        await this.database.metadata.delete(key);
+      } else {
+        await this.database.metadata.put({ key, value: next });
+      }
+    });
+  }
+
+  async resolveMutationConflict(
+    noteId: string,
+    operationId: string,
+    serverNote: Note,
+    actorUserId: string,
+  ): Promise<ConflictResolutionResult> {
+    const id = z.string().min(1).parse(noteId);
+    const expectedOperationId = z.string().min(1).parse(operationId);
+    const parsedServer = parseNote({ ...withoutSyncError(parseNote(serverNote)), syncStatus: "synced" });
+    const now = timestampSchema.parse(this.now());
+
+    return this.database.transaction(
+      "rw",
+      this.database.notes,
+      this.database.outbox,
+      this.database.metadata,
+      async () => {
+        const mutation = await this.database.outbox.get(id);
+        if (!mutation || mutation.operationId !== expectedOperationId) {
+          return { outcome: "skipped" };
+        }
+
+        await this.database.outbox.delete(id);
+        await this.database.notes.put(toStoredNote(parsedServer));
+
+        if (sameNoteContent(mutation.payload, parsedServer)) {
+          return { outcome: "identical" };
+        }
+
+        if (mutation.kind === "delete" && sameNoteBodyMetadata(mutation.payload, parsedServer)) {
+          return { outcome: "identical" };
+        }
+
+        // enc:v2 ciphertext binds noteId as AES-GCM AAD, so copying to a new note ID would make it undecryptable.
+        if (
+          mutation.payload.body.startsWith("enc:v2:") ||
+          Boolean(mutation.payload.lockHash && isEncryptedBody(mutation.payload.body))
+        ) {
+          const key = lockedConflictKey(id);
+          const record = await this.database.metadata.get(key);
+          const existingList = Array.isArray(record?.value)
+            ? (record.value as LockedConflictCopy[])
+            : [];
+          const duplicate = existingList.find(
+            (c) => c.body === mutation.payload.body && c.updatedAt === mutation.payload.updatedAt,
+          );
+          if (duplicate) {
+            return { outcome: "saved-locked-copy", lockedConflict: duplicate };
+          }
+          const lockedConflict: LockedConflictCopy = {
+            conflictId: globalThis.crypto.randomUUID(),
+            id,
+            userId: mutation.payload.userId,
+            title: mutation.payload.title,
+            body: mutation.payload.body,
+            lockHash: mutation.payload.lockHash ?? null,
+            updatedAt: mutation.payload.updatedAt,
+            savedAt: now,
+          };
+          const nextList = [lockedConflict, ...existingList].slice(0, 10);
+          await this.database.metadata.put({ key, value: nextList });
+          return { outcome: "saved-locked-copy", lockedConflict };
+        }
+
+        const conflictId = globalThis.crypto.randomUUID();
+        const baseTitle = (mutation.payload.title || "Untitled note").trim();
+        const conflictTitle = `${baseTitle} (Conflict copy)`.slice(0, 500);
+        const conflictOpId = z.string().min(1).parse(this.createOperationId());
+        const conflictNote = parseNote({
+          id: conflictId,
+          userId: actorUserId,
+          title: conflictTitle,
+          body: mutation.payload.body,
+          tags: [...mutation.payload.tags],
+          isPinned: mutation.payload.isPinned,
+          isArchived: false,
+          lockHash: null,
+          reminderAt: mutation.payload.reminderAt ?? null,
+          folder: mutation.payload.folder ?? "",
+          workspaceId: mutation.payload.workspaceId ?? null,
+          deletedAt: null,
+          createdAt: now,
+          updatedAt: now,
+          syncStatus: "pending",
+        });
+
+        const conflictMutation: OutboxMutation = {
+          noteId: conflictId,
+          userId: actorUserId,
+          kind: "upsert",
+          payload: conflictNote,
+          baseUpdatedAt: null,
+          operationId: conflictOpId,
+          attempts: 0,
+          createdAt: now,
+          updatedAt: now,
+        };
+
+        await this.database.notes.put(toStoredNote(conflictNote));
+        await this.database.outbox.put(conflictMutation);
+
+        return { outcome: "created-copy", conflictNote };
+      },
+    );
+  }
+
   async clearUserData(userId: string | null): Promise<ClearUserDataResult> {
     const ownerId = userIdSchema.parse(userId);
     const foldersMetaKey = ownerId === null ? "custom-folders" : `custom-folders:${ownerId}`;
@@ -649,6 +859,15 @@ export class NotesRepository {
                 (mutation.payload.userId === ownerId || mutation.payload.sharedFor === ownerId)),
           )
           .delete();
+
+        const allMeta = await this.database.metadata.toArray();
+        for (const rec of allMeta) {
+          if (!rec.key.startsWith(LOCKED_CONFLICT_PREFIX)) continue;
+          const items = Array.isArray(rec.value) ? (rec.value as LockedConflictCopy[]) : [];
+          if (items.some((item) => item.userId === ownerId)) {
+            await this.database.metadata.delete(rec.key);
+          }
+        }
 
         return { notesDeleted: notesDeleted + sharedDeleted + workspaceDeleted, mutationsDeleted };
       },

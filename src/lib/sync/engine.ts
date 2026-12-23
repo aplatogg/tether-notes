@@ -17,12 +17,29 @@ export interface SyncEngineState {
   error?: string;
 }
 
+export interface SyncMutationOptions {
+  baseUpdatedAt?: string | null;
+}
+
+export interface SyncMutationResult {
+  note: Note;
+  conflict?: boolean;
+}
+
+export interface DeltaPullResult {
+  notes: Note[];
+  /** Complete set of remote note IDs from digest (MUST be used for pruneRemoteMissing). */
+  allRemoteIds: ReadonlySet<string>;
+  partial: boolean;
+}
+
 export interface SyncAdapter {
   /** When true, adapter.subscribe() handles periodic lightweight digest checks. */
   managesOwnPolling?: boolean;
   pull(userId: string): Promise<Note[]>;
-  upsert(note: Note): Promise<Note | void>;
-  softDelete(note: Note): Promise<Note | void>;
+  pullDelta?(userId: string, localVersions: ReadonlyMap<string, string>): Promise<DeltaPullResult>;
+  upsert(note: Note, options?: SyncMutationOptions): Promise<Note | SyncMutationResult | void>;
+  softDelete(note: Note, options?: SyncMutationOptions): Promise<Note | SyncMutationResult | void>;
   /** Permanent removal, used by the 30-day trash. */
   purge?(noteId: string, options?: { onlyTrashed?: boolean }): Promise<boolean | void>;
   subscribe?: (
@@ -58,6 +75,17 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
+function unwrapMutationResult(res: Note | SyncMutationResult | void): {
+  note?: Note;
+  conflict: boolean;
+} {
+  if (!res) return { conflict: false };
+  if (typeof res === "object" && "note" in res) {
+    return { note: res.note, conflict: Boolean(res.conflict) };
+  }
+  return { note: res, conflict: false };
+}
+
 export class SyncEngine {
   private readonly listeners = new Set<StateListener>();
   private readonly remoteListeners = new Set<(event: RemoteEvent) => void>();
@@ -79,6 +107,7 @@ private readonly now: () => string;
   private active = false;
   private runToken = 0;
   private resyncNeeded = false;
+  private pendingPull = false;
   private pollTimer: ReturnType<typeof globalThis.setInterval> | null = null;
   private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private lastPullAt = 0;
@@ -336,6 +365,7 @@ async stop(): Promise<void> {
   }
 
   async sync(): Promise<void> {
+    this.pendingPull = true;
     if (this.syncPromise) {
       this.resyncNeeded = true;
       return this.syncPromise;
@@ -343,8 +373,10 @@ async stop(): Promise<void> {
 
     const run = async () => {
       do {
+        const shouldPull = this.pendingPull;
+        this.pendingPull = false;
         this.resyncNeeded = false;
-        await this.runSync();
+        await this.runSync({ skipPull: !shouldPull });
       } while (this.resyncNeeded && !this.stopped && !this.stopping);
     };
 
@@ -355,7 +387,30 @@ async stop(): Promise<void> {
     return this.syncPromise;
   }
 
-  private async runSync(): Promise<void> {
+  /** Pushes pending local mutations without pulling all notes from the server. */
+  async push(): Promise<void> {
+    if (this.syncPromise) {
+      this.resyncNeeded = true;
+      return this.syncPromise;
+    }
+
+    const run = async () => {
+      do {
+        const shouldPull = this.pendingPull;
+        this.pendingPull = false;
+        this.resyncNeeded = false;
+        await this.runSync({ skipPull: !shouldPull });
+      } while (this.resyncNeeded && !this.stopped && !this.stopping);
+    };
+
+    this.syncPromise = run().finally(() => {
+      this.syncPromise = null;
+    });
+
+    return this.syncPromise;
+  }
+
+  private async runSync(options: { skipPull?: boolean } = {}): Promise<void> {
     const token = this.runToken;
     const isCancelled = () => this.stopped || this.stopping || token !== this.runToken;
     if (isCancelled()) return;
@@ -372,7 +427,7 @@ async stop(): Promise<void> {
       return;
     }
 
-    let pulled = false;
+    let pulled = Boolean(options.skipPull);
     for (let attempt = 1; attempt <= this.maxAttempts; attempt += 1) {
       this.setState({ phase: "syncing", pending, attempt });
 
@@ -438,11 +493,32 @@ async stop(): Promise<void> {
     }
 
     const pullStartSeq = this.evictSeq;
-    const remoteNotes = await this.adapter.pull(this.userId);
+    let fetchedNotes: Note[];
+    let allRemoteIds: ReadonlySet<string>;
+    let isPartial = false;
+
+    if (this.adapter.pullDelta) {
+      const localList = await this.repository.list(this.userId);
+      if (this.stopped || this.stopping || token !== this.runToken) return;
+      const localVersions = new Map<string, string>();
+      for (const note of localList) {
+        if (note.syncStatus === "synced") {
+          localVersions.set(note.id, note.updatedAt);
+        }
+      }
+      const delta = await this.adapter.pullDelta(this.userId, localVersions);
+      fetchedNotes = delta.notes;
+      allRemoteIds = delta.allRemoteIds;
+      isPartial = delta.partial;
+    } else {
+      fetchedNotes = await this.adapter.pull(this.userId);
+      allRemoteIds = new Set(fetchedNotes.map((note) => note.id));
+    }
+
     if (this.stopped || this.stopping || token !== this.runToken) {
       return;
     }
-    const nonEvicted = remoteNotes.filter((note) => {
+    const nonEvicted = fetchedNotes.filter((note) => {
       const evictedSeq = this.evictedAtSeq.get(note.id);
       return evictedSeq === undefined || evictedSeq <= pullStartSeq;
     });
@@ -451,7 +527,31 @@ async stop(): Promise<void> {
         ? { ...note, sharedFor: this.userId }
         : note,
     );
-    this.lastPull = taggedNotes;
+
+    const effectiveRemoteIds = new Set<string>();
+    for (const id of allRemoteIds) {
+      const evictedSeq = this.evictedAtSeq.get(id);
+      if (evictedSeq === undefined || evictedSeq <= pullStartSeq) {
+        effectiveRemoteIds.add(id);
+      }
+    }
+
+    if (!isPartial) {
+      this.lastPull = taggedNotes;
+    } else {
+      const seed = this.lastPull ?? (await this.repository.list(this.userId));
+      if (this.stopped || this.stopping || token !== this.runToken) return;
+      const mergedMap = new Map<string, Note>();
+      for (const note of seed) {
+        if (effectiveRemoteIds.has(note.id)) {
+          mergedMap.set(note.id, note);
+        }
+      }
+      for (const note of taggedNotes) {
+        mergedMap.set(note.id, note);
+      }
+      this.lastPull = [...mergedMap.values()];
+    }
     this.lastPullAt = this.nowMs();
 
     for (const tagged of taggedNotes) {
@@ -463,12 +563,11 @@ async stop(): Promise<void> {
     }
 
     if (this.stopped || this.stopping || token !== this.runToken) return;
-    const remoteIds = new Set(nonEvicted.map((note) => note.id));
-    await this.repository.claimLegacyWorkspaceOutbox(this.userId, remoteIds);
+    await this.repository.claimLegacyWorkspaceOutbox(this.userId, effectiveRemoteIds);
 
     if (this.stopped || this.stopping || token !== this.runToken) return;
     // Rows that vanished remotely (hard purge) and aren't pending locally.
-    await this.repository.pruneRemoteMissing(this.userId, remoteIds);
+    await this.repository.pruneRemoteMissing(this.userId, effectiveRemoteIds);
   }
 
   private async pushOutbox(token = this.runToken): Promise<void> {
@@ -482,15 +581,60 @@ async stop(): Promise<void> {
     for (const mutation of mutations) {
       if (this.stopped || this.stopping || token !== this.runToken) return;
       try {
-        const serverNote =
+        const mutOpts: SyncMutationOptions | undefined =
+          mutation.baseUpdatedAt !== undefined
+            ? { baseUpdatedAt: mutation.baseUpdatedAt }
+            : undefined;
+        const rawRes =
           mutation.kind === "delete"
-            ? await this.adapter.softDelete(mutation.payload)
-            : await this.adapter.upsert(mutation.payload);
+            ? await this.adapter.softDelete(mutation.payload, mutOpts)
+            : await this.adapter.upsert(mutation.payload, mutOpts);
 
+        const { note: serverNote, conflict } = unwrapMutationResult(rawRes);
         const taggedServerNote =
           serverNote && serverNote.workspaceId && serverNote.userId !== this.userId
             ? { ...serverNote, sharedFor: this.userId }
             : serverNote;
+
+        if (conflict && taggedServerNote) {
+          const resolved = await this.repository.resolveMutationConflict(
+            mutation.noteId,
+            mutation.operationId,
+            taggedServerNote,
+            this.userId,
+          );
+          if (resolved.outcome !== "skipped") {
+            if (this.lastPull) {
+              const idx = this.lastPull.findIndex((item) => item.id === taggedServerNote.id);
+              if (idx >= 0) {
+                this.lastPull[idx] = taggedServerNote;
+              } else {
+                this.lastPull.push(taggedServerNote);
+              }
+            }
+            for (const listener of this.remoteListeners) {
+              listener({ type: "note", note: taggedServerNote });
+            }
+            if (resolved.conflictNote) {
+              if (this.lastPull) {
+                this.lastPull.push(resolved.conflictNote);
+              }
+              for (const listener of this.remoteListeners) {
+                listener({ type: "note", note: resolved.conflictNote });
+              }
+              // Push the newly created conflict copy in the next sync pass.
+              this.resyncNeeded = true;
+            }
+            if (resolved.lockedConflict && typeof window !== "undefined") {
+              window.dispatchEvent(
+                new CustomEvent("tether:locked-conflict", {
+                  detail: { noteId: mutation.noteId },
+                }),
+              );
+            }
+          }
+          continue;
+        }
 
         const completion = await this.repository.completeMutation(
           mutation.noteId,
@@ -531,10 +675,11 @@ async stop(): Promise<void> {
                 workspaceId: null,
                 updatedAt: new Date(bumpedMs).toISOString(),
               };
-              const serverNote =
+              const rawRescue =
                 mutation.kind === "delete"
                   ? await this.adapter.softDelete(rescuedPayload)
                   : await this.adapter.upsert(rescuedPayload);
+              const { note: serverNote } = unwrapMutationResult(rawRescue);
               const rescueCompletion = await this.repository.completeMutation(
                 mutation.noteId,
                 mutation.operationId,

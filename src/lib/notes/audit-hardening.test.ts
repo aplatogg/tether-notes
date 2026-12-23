@@ -1,0 +1,674 @@
+// @vitest-environment node
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { IDBFactory, IDBKeyRange } from "fake-indexeddb";
+import { describe, expect, it } from "vitest";
+import worker from "../../../worker/src/index.js";
+import { createCloudflareSyncAdapter } from "@/lib/cloudflare/adapter";
+import { CloudflareTetherClient } from "@/lib/cloudflare/client";
+import { createNotesDatabase } from "@/lib/db/database";
+import { NotesRepository } from "@/lib/db/repository";
+import {
+  createLockSecret,
+  decryptLockedBody,
+  encryptLockedBody,
+} from "@/lib/notes/lock";
+import { createDraftNote } from "@/lib/notes/model";
+import type { Note } from "@/lib/notes/types";
+import { SyncEngine } from "@/lib/sync/engine";
+
+interface MockEnv {
+  DB: ReturnType<typeof createD1Mock>["db"];
+  ATTACHMENTS_KV: ReturnType<typeof createKvMock>["kv"];
+  ATTACH_SIGNING_KEY: string;
+  queryCount: () => number;
+  resetQueryCount: () => void;
+  sqlite: DatabaseSync;
+  kvStore: Map<string, { value: Uint8Array; metadata?: unknown }>;
+}
+
+function createKvMock() {
+  const store = new Map<string, { value: Uint8Array; metadata?: unknown }>();
+  const kv = {
+    async put(key: string, value: ReadableStream | ArrayBuffer | Uint8Array | string, opts?: { metadata?: unknown }) {
+      let bytes: Uint8Array;
+      if (typeof value === "string") {
+        bytes = new TextEncoder().encode(value);
+      } else if (value instanceof Uint8Array) {
+        bytes = value;
+      } else if (value instanceof ArrayBuffer) {
+        bytes = new Uint8Array(value);
+      } else {
+        const buf = await new Response(value).arrayBuffer();
+        bytes = new Uint8Array(buf);
+      }
+      store.set(key, { value: bytes, metadata: opts?.metadata });
+    },
+    async getWithMetadata(key: string) {
+      const entry = store.get(key);
+      if (!entry) return { value: null, metadata: null };
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(entry.value);
+          controller.close();
+        },
+      });
+      return { value: stream, metadata: entry.metadata ?? null };
+    },
+    async delete(key: string) {
+      store.delete(key);
+    },
+  };
+  return { kv, store };
+}
+
+function createD1Mock(schemaSql: string) {
+  const sqlite = new DatabaseSync(":memory:");
+  sqlite.exec("PRAGMA foreign_keys = ON;");
+  sqlite.exec(schemaSql);
+  let queries = 0;
+
+  const prepare = (sql: string) => {
+    let bound: unknown[] = [];
+    const stmtApi = {
+      bind(...args: unknown[]) {
+        bound = args;
+        return stmtApi;
+      },
+      async first() {
+        queries += 1;
+        const stmt = sqlite.prepare(sql);
+        const row = stmt.get(...(bound as never[]));
+        return row === undefined ? null : row;
+      },
+      async all() {
+        queries += 1;
+        const stmt = sqlite.prepare(sql);
+        const results = stmt.all(...(bound as never[]));
+        return { results, success: true };
+      },
+      async run() {
+        queries += 1;
+        const stmt = sqlite.prepare(sql);
+        const info = stmt.run(...(bound as never[]));
+        return {
+          success: true,
+          meta: {
+            changes: Number(info.changes ?? 0),
+            last_row_id: Number(info.lastInsertRowid ?? 0),
+          },
+        };
+      },
+      _execRaw() {
+        queries += 1;
+        const trimmed = sql.trim().toUpperCase();
+        const stmt = sqlite.prepare(sql);
+        if (trimmed.startsWith("SELECT") || trimmed.includes("RETURNING")) {
+          const results = stmt.all(...(bound as never[]));
+          return { results, success: true, meta: { changes: 0 } };
+        }
+        const info = stmt.run(...(bound as never[]));
+        return {
+          results: [],
+          success: true,
+          meta: { changes: Number(info.changes ?? 0) },
+        };
+      },
+    };
+    return stmtApi;
+  };
+
+  const db = {
+    prepare,
+    async batch(statements: Array<ReturnType<typeof prepare>>) {
+      sqlite.exec("BEGIN");
+      try {
+        const results = statements.map((s) => s._execRaw());
+        sqlite.exec("COMMIT");
+        return results;
+      } catch (err) {
+        sqlite.exec("ROLLBACK");
+        throw err;
+      }
+    },
+  };
+
+  return {
+    db,
+    sqlite,
+    queryCount: () => queries,
+    resetQueryCount: () => {
+      queries = 0;
+    },
+  };
+}
+
+function createWorkerEnv(): MockEnv {
+  const schemaPath = resolve(process.cwd(), "worker/schema.sql");
+  const schemaSql = readFileSync(schemaPath, "utf8");
+  const { db, sqlite, queryCount, resetQueryCount } = createD1Mock(schemaSql);
+  const { kv, store } = createKvMock();
+  return {
+    DB: db,
+    ATTACHMENTS_KV: kv,
+    ATTACH_SIGNING_KEY: "test-signing-key-32-chars-minimum-ok",
+    queryCount,
+    resetQueryCount,
+    sqlite,
+    kvStore: store,
+  };
+}
+
+async function callWorker(
+  env: MockEnv,
+  path: string,
+  init: RequestInit = {},
+): Promise<{ status: number; json: Record<string, unknown> }> {
+  const req = new Request(`https://api.tether.test${path}`, init);
+  const res: Response = await worker.fetch(req, env);
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  return { status: res.status, json: data };
+}
+
+async function signUpUser(env: MockEnv, email: string, password = "Password123!") {
+  const res = await callWorker(env, "/api/auth/signup", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ email, password }),
+  });
+  expect(res.status).toBe(201);
+  const session = res.json.session as { access_token: string; user: { id: string; email: string } };
+  return session;
+}
+
+function createWorkerBackedClient(env: MockEnv, requestLog?: string[]): CloudflareTetherClient {
+  const origFetch = globalThis.fetch;
+  const patchedFetch: typeof fetch = async (input, init) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    if (urlStr.startsWith("https://api.tether.test")) {
+      const parsed = new URL(urlStr);
+      requestLog?.push(`${init?.method || "GET"} ${parsed.pathname}${parsed.search}`);
+      const req = new Request(urlStr, init);
+      return worker.fetch(req, env);
+    }
+    return origFetch(input, init);
+  };
+  globalThis.fetch = patchedFetch;
+  return new CloudflareTetherClient("https://api.tether.test");
+}
+
+function makeRemotePayload(note: Note, baseUpdatedAt?: string | null) {
+  return {
+    id: note.id,
+    user_id: note.userId,
+    title: note.title,
+    body: note.body,
+    tags: note.tags,
+    is_pinned: note.isPinned,
+    is_archived: note.isArchived,
+    lock_hash: note.lockHash ?? null,
+    reminder_at: note.reminderAt ?? null,
+    folder: note.folder ?? "",
+    workspace_id: note.workspaceId ?? null,
+    deleted_at: note.deletedAt,
+    created_at: note.createdAt,
+    updated_at: note.updatedAt,
+    ...(baseUpdatedAt !== undefined ? { base_updated_at: baseUpdatedAt } : {}),
+  };
+}
+
+describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
+  it("#1: digest and pull queries use indexes (no SCAN notes) and return identical note sets", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "owner@example.com");
+    const u2 = await signUpUser(env, "other@example.com");
+
+    const digestPlan = env.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT id, updated_at FROM notes WHERE user_id = ?1
+         UNION
+         SELECT n.id, n.updated_at FROM workspace_members wm
+         JOIN notes n ON n.workspace_id = wm.workspace_id
+         WHERE wm.user_id = ?1`,
+      )
+      .all(u1.user.id) as Array<{ detail: string }>;
+    const pullPlan = env.sqlite
+      .prepare(
+        `EXPLAIN QUERY PLAN
+         SELECT n.* FROM notes n
+         WHERE n.id IN (
+           SELECT id FROM notes WHERE user_id = ?1
+           UNION
+           SELECT n2.id FROM workspace_members wm
+           JOIN notes n2 ON n2.workspace_id = wm.workspace_id
+           WHERE wm.user_id = ?1
+         )
+         ORDER BY n.updated_at ASC, n.id ASC`,
+      )
+      .all(u1.user.id) as Array<{ detail: string }>;
+
+    for (const row of [...digestPlan, ...pullPlan]) {
+      expect(row.detail).not.toMatch(/\bSCAN\s+(?:notes|n|n2)\b/i);
+    }
+
+    const wsRes = await callWorker(env, "/api/workspaces", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${u1.access_token}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ name: "Shared Team" }),
+    });
+    const wsId = wsRes.json.id as string;
+
+    const now = "2026-12-20T01:00:00.000Z";
+    const personalNote = {
+      ...createDraftNote({ userId: u1.user.id, title: "Personal" }),
+      createdAt: now,
+      updatedAt: now,
+    };
+    const wsNote = {
+      ...createDraftNote({ userId: u1.user.id, title: "Workspace Note" }),
+      workspaceId: wsId,
+      createdAt: now,
+      updatedAt: now,
+    };
+    const otherNote = {
+      ...createDraftNote({ userId: u2.user.id, title: "Other User" }),
+      createdAt: now,
+      updatedAt: now,
+    };
+
+    await callWorker(env, `/api/notes/${personalNote.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(personalNote)),
+    });
+    await callWorker(env, `/api/notes/${wsNote.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(wsNote)),
+    });
+    await callWorker(env, `/api/notes/${otherNote.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u2.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(otherNote)),
+    });
+
+    const digestRes = await callWorker(env, "/api/notes/digest", {
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    const pullRes = await callWorker(env, "/api/notes", {
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    const deltaRes = await callWorker(env, `/api/notes?ids=${wsNote.id}`, {
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+
+    const digestIds = ((digestRes.json.notes as Array<{ id: string }>) || []).map((n) => n.id).sort();
+    const pullIds = ((pullRes.json.ownRows as Array<{ id: string }>) || []).map((n) => n.id).sort();
+    const deltaIds = ((deltaRes.json.ownRows as Array<{ id: string }>) || []).map((n) => n.id);
+
+    expect(digestIds).toEqual([personalNote.id, wsNote.id].sort());
+    expect(pullIds).toEqual(digestIds);
+    expect(deltaIds).toEqual([wsNote.id]);
+  });
+
+  it("#2: server enforces base_updated_at conflict (409), skips identical/legacy, and SyncEngine preserves conflict copies + enc:v2 AAD", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "conflict@example.com");
+    const t0 = "2026-12-20T10:00:00.000Z";
+    const t1 = "2026-12-20T10:01:00.000Z";
+    const t2 = "2026-12-20T10:02:00.000Z";
+    const t3 = "2026-12-20T10:03:00.000Z";
+
+    const noteId = crypto.randomUUID();
+    const baseNote = {
+      ...createDraftNote({ userId: u1.user.id, title: "Shared Doc", body: "<p>v0</p>" }),
+      id: noteId,
+      createdAt: t0,
+      updatedAt: t0,
+    };
+    await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(baseNote, null)),
+    });
+
+    // Server advances to T2
+    const serverEdit = { ...baseNote, body: "<p>Laptop v2</p>", updatedAt: t2 };
+    const okV2 = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(serverEdit, t0)),
+    });
+    expect(okV2.status).toBe(200);
+
+    // Stale base_updated_at with different content -> 409 conflict
+    const staleDifferent = { ...baseNote, body: "<p>Phone stale</p>", updatedAt: t3 };
+    const conflictRes = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(staleDifferent, t0)),
+    });
+    expect(conflictRes.status).toBe(409);
+    expect(conflictRes.json.conflict).toBe(true);
+
+    // Stale base_updated_at with identical content -> 200 idempotent
+    const staleSame = { ...serverEdit, updatedAt: t3 };
+    const identicalRes = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(staleSame, t0)),
+    });
+    expect(identicalRes.status).toBe(200);
+
+    // Legacy client without base_updated_at -> 200 LWW
+    const legacyEdit = { ...serverEdit, body: "<p>Legacy Android</p>", updatedAt: t3 };
+    const legacyRes = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(legacyEdit)),
+    });
+    expect(legacyRes.status).toBe(200);
+
+    // Full SyncEngine conflict test (newer offline edit T3 vs server T2)
+    const client = createWorkerBackedClient(env);
+    await client.auth.signInWithPassword({ email: "conflict@example.com", password: "Password123!" });
+    const adapter = createCloudflareSyncAdapter(client);
+    const db = createNotesDatabase(`conflict-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    let clock = t1;
+    const repo = new NotesRepository(db, { now: () => clock });
+    const engine = new SyncEngine(repo, adapter, u1.user.id, { pollIntervalMs: 0, sleep: async () => undefined });
+
+    // Seed local as synced at t3 (legacyEdit), then server moves ahead without local knowing
+    const currentServerRes = await callWorker(env, "/api/notes", {
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    const currentServerRow = (currentServerRes.json.ownRows as Array<Record<string, unknown>>)[0];
+    const currentServerNote: Note = {
+      id: currentServerRow.id as string,
+      userId: u1.user.id,
+      title: currentServerRow.title as string,
+      body: currentServerRow.body as string,
+      tags: [],
+      isPinned: false,
+      isArchived: false,
+      lockHash: null,
+      reminderAt: null,
+      folder: "",
+      workspaceId: null,
+      deletedAt: null,
+      createdAt: currentServerRow.created_at as string,
+      updatedAt: currentServerRow.updated_at as string,
+      syncStatus: "synced",
+    };
+    await repo.applyRemoteUpsert(currentServerNote);
+
+    // Another device updates server to T4
+    const t4 = "2026-12-20T10:04:00.000Z";
+    await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload({ ...currentServerNote, body: "<p>Laptop v4</p>", updatedAt: t4 }, t3)),
+    });
+
+    // Offline edit on phone at T5 (newer timestamp, but baseUpdatedAt = t3!)
+    clock = "2026-12-20T10:05:00.000Z";
+    await repo.localUpsert({ ...currentServerNote, body: "<p>Phone offline paragraph</p>" }, u1.user.id);
+    await engine.push();
+
+    const allNotes = await repo.list(u1.user.id);
+    const original = allNotes.find((n) => n.id === noteId);
+    const conflictCopy = allNotes.find((n) => n.id !== noteId && n.title.includes("(Conflict copy)"));
+    expect(original?.body).toBe("<p>Laptop v4</p>");
+    expect(conflictCopy?.body).toBe("<p>Phone offline paragraph</p>");
+    expect(conflictCopy?.syncStatus).toBe("synced");
+
+    // Locked enc:v2 note conflict preserves original noteId for AAD decryption
+    const pin = "SecretPin99!";
+    const lockHash = await createLockSecret(pin);
+    const lockedId = crypto.randomUUID();
+    const encServer = await encryptLockedBody("<p>Server secret</p>", pin, lockHash, lockedId);
+    const encPhone = await encryptLockedBody("<p>Phone secret</p>", pin, lockHash, lockedId);
+    const lockedServerNote: Note = {
+      ...createDraftNote({ userId: u1.user.id, title: "Locked" }),
+      id: lockedId,
+      lockHash,
+      body: encServer,
+      createdAt: t0,
+      updatedAt: t0,
+      syncStatus: "synced",
+    };
+    await callWorker(env, `/api/notes/${lockedId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(lockedServerNote, null)),
+    });
+    await repo.applyRemoteUpsert(lockedServerNote);
+    await callWorker(env, `/api/notes/${lockedId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(
+        makeRemotePayload(
+          { ...lockedServerNote, body: await encryptLockedBody("<p>Laptop secret v2</p>", pin, lockHash, lockedId), updatedAt: t2 },
+          t0,
+        ),
+      ),
+    });
+
+    clock = "2026-12-20T10:06:00.000Z";
+    await repo.localUpsert({ ...lockedServerNote, body: encPhone }, u1.user.id);
+    await engine.push();
+
+    const lockedConflicts = await repo.listLockedConflictCopies(lockedId);
+    expect(lockedConflicts).toHaveLength(1);
+    expect(lockedConflicts[0]?.id).toBe(lockedId);
+    const decrypted = await decryptLockedBody(
+      lockedConflicts[0]!.body,
+      pin,
+      lockedConflicts[0]!.lockHash!,
+      lockedConflicts[0]!.id,
+    );
+    expect(decrypted).toBe("<p>Phone secret</p>");
+    await db.delete();
+  });
+
+  it("#3: autosave uses push() without pulling, delta pull fetches only changed IDs, and pruneRemoteMissing uses full digest IDs", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "delta@example.com");
+    const t0 = "2026-12-20T11:00:00.000Z";
+    const t1 = "2026-12-20T11:05:00.000Z";
+
+    const seededNotes: Note[] = [];
+    for (let i = 0; i < 10; i += 1) {
+      const n: Note = {
+        ...createDraftNote({ userId: u1.user.id, title: `Note ${i}`, body: `<p>Body ${i}</p>` }),
+        createdAt: t0,
+        updatedAt: t0,
+        syncStatus: "synced",
+      };
+      seededNotes.push(n);
+      await callWorker(env, `/api/notes/${n.id}`, {
+        method: "PUT",
+        headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+        body: JSON.stringify(makeRemotePayload(n, null)),
+      });
+    }
+
+    const requests: string[] = [];
+    const client = createWorkerBackedClient(env, requests);
+    await client.auth.signInWithPassword({ email: "delta@example.com", password: "Password123!" });
+    const adapter = createCloudflareSyncAdapter(client);
+    const db = createNotesDatabase(`delta-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    const repo = new NotesRepository(db, { now: () => t1 });
+    const engine = new SyncEngine(repo, adapter, u1.user.id, { pollIntervalMs: 0, sleep: async () => undefined });
+
+    await engine.sync(); // Initial sync
+    expect((await repo.list(u1.user.id))).toHaveLength(10);
+
+    // Autosave push() should NOT pull /api/notes or /api/notes/digest
+    requests.length = 0;
+    await repo.localUpsert({ ...seededNotes[0]!, body: "<p>Edited locally</p>" }, u1.user.id);
+    await engine.push();
+    expect(requests.some((r) => r.startsWith("GET /api/notes"))).toBe(false);
+    expect(requests.filter((r) => r.startsWith("PUT /api/notes/"))).toHaveLength(1);
+
+    // Remote device updates ONLY note[1]
+    requests.length = 0;
+    await callWorker(env, `/api/notes/${seededNotes[1]!.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(
+        makeRemotePayload({ ...seededNotes[1]!, body: "<p>Updated remotely</p>", updatedAt: "2026-12-20T11:10:00.000Z" }, t0),
+      ),
+    });
+
+    await engine.sync();
+    expect(requests).toContain("GET /api/notes/digest");
+    expect(requests).toContain(`GET /api/notes?ids=${seededNotes[1]!.id}`);
+    expect(requests).not.toContain("GET /api/notes");
+    expect((await repo.get(seededNotes[1]!.id))?.body).toBe("<p>Updated remotely</p>");
+    // All 10 notes remain intact (pruneRemoteMissing did NOT drop the 9 unchanged notes)
+    expect((await repo.list(u1.user.id))).toHaveLength(10);
+
+    // Remote device purges note[9]; delta pull prunes only note[9]
+    await callWorker(env, `/api/notes/${seededNotes[9]!.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    await engine.sync();
+    expect(await repo.get(seededNotes[9]!.id)).toBeUndefined();
+    expect((await repo.list(u1.user.id))).toHaveLength(9);
+    await db.delete();
+  });
+
+  it("#4: D1 query count stays well under 50 when deleting note (25 attachments) or account (35 attachments), and soft-delete rejects non-object JSON with 400", async () => {
+    const env = createWorkerEnv();
+    const u1 = await signUpUser(env, "attach@example.com", "Password123!");
+    const now = "2026-12-20T12:00:00.000Z";
+
+    // Non-object JSON on PATCH /api/notes/:id/soft-delete -> 400
+    const noteId = crypto.randomUUID();
+    for (const badBody of ["1", '"x"', "[]", "true"]) {
+      const badRes = await callWorker(env, `/api/notes/${noteId}/soft-delete`, {
+        method: "PATCH",
+        headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+        body: badBody,
+      });
+      expect(badRes.status).toBe(400);
+    }
+
+    // Create note with 25 attachments
+    const note1 = { ...createDraftNote({ userId: u1.user.id, title: "With 25" }), id: noteId, createdAt: now, updatedAt: now };
+    await callWorker(env, `/api/notes/${note1.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(note1)),
+    });
+    for (let i = 0; i < 25; i += 1) {
+      const p = `${u1.user.id}/${note1.id}/att-${i}.txt`;
+      env.kvStore.set(`att:${p}`, { value: new Uint8Array([1, 2, 3]) });
+      env.sqlite
+        .prepare("INSERT INTO note_attachments (id, note_id, user_id, path, name, mime, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(crypto.randomUUID(), note1.id, u1.user.id, p, `att-${i}.txt`, "text/plain", 3, now);
+    }
+
+    env.resetQueryCount();
+    const delNoteRes = await callWorker(env, `/api/notes/${note1.id}`, {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${u1.access_token}` },
+    });
+    expect(delNoteRes.status).toBe(200);
+    expect(env.queryCount()).toBeLessThanOrEqual(20);
+    expect(env.kvStore.size).toBe(0);
+
+    // Create another note with 35 attachments and delete account
+    const note2Id = crypto.randomUUID();
+    const note2 = { ...createDraftNote({ userId: u1.user.id, title: "With 35" }), id: note2Id, createdAt: now, updatedAt: now };
+    await callWorker(env, `/api/notes/${note2.id}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify(makeRemotePayload(note2)),
+    });
+    for (let i = 0; i < 35; i += 1) {
+      const p = `${u1.user.id}/${note2.id}/att-${i}.txt`;
+      env.kvStore.set(`att:${p}`, { value: new Uint8Array([4, 5]) });
+      env.sqlite
+        .prepare("INSERT INTO note_attachments (id, note_id, user_id, path, name, mime, size_bytes, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)")
+        .run(crypto.randomUUID(), note2.id, u1.user.id, p, `att-${i}.txt`, "text/plain", 2, now);
+    }
+
+    env.resetQueryCount();
+    const delAcctRes = await callWorker(env, "/api/auth/account", {
+      method: "DELETE",
+      headers: { Authorization: `Bearer ${u1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ password: "Password123!" }),
+    });
+    expect(delAcctRes.status).toBe(200);
+    expect(env.queryCount()).toBeLessThanOrEqual(20);
+  });
+
+  it("#6: POST /api/auth/change-password validates input, rotates session, invalidates old tokens, and updates login password", async () => {
+    const env = createWorkerEnv();
+    const s1 = await signUpUser(env, "pwuser@example.com", "OldPassword1!");
+
+    const wrongRes = await callWorker(env, "/api/auth/change-password", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "WrongPassword!", newPassword: "NewPassword1!" }),
+    });
+    expect(wrongRes.status).toBe(401);
+
+    const shortRes = await callWorker(env, "/api/auth/change-password", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "OldPassword1!", newPassword: "short" }),
+    });
+    expect(shortRes.status).toBe(400);
+
+    const okRes = await callWorker(env, "/api/auth/change-password", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${s1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "OldPassword1!", newPassword: "NewPassword1!" }),
+    });
+    expect(okRes.status).toBe(200);
+    const newSession = okRes.json.session as { access_token: string };
+    expect(newSession.access_token).not.toBe(s1.access_token);
+
+    // Old token invalidated
+    const oldMe = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${s1.access_token}` },
+    });
+    expect(oldMe.status).toBe(401);
+
+    // New token works
+    const newMe = await callWorker(env, "/api/auth/me", {
+      headers: { Authorization: `Bearer ${newSession.access_token}` },
+    });
+    expect(newMe.status).toBe(200);
+
+    // Sign in with new password succeeds; old password fails
+    const oldLogin = await callWorker(env, "/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "pwuser@example.com", password: "OldPassword1!" }),
+    });
+    expect(oldLogin.status).toBe(401);
+
+    const newLogin = await callWorker(env, "/api/auth/signin", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ email: "pwuser@example.com", password: "NewPassword1!" }),
+    });
+    expect(newLogin.status).toBe(200);
+  });
+});

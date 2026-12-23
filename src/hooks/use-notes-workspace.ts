@@ -262,7 +262,7 @@ export function useNotesWorkspace(
       activeRepository.localUpsert(draft, userId),
     );
     applyLocalPatch(saved);
-    void engineRef.current?.sync();
+    void engineRef.current?.push();
     return saved;
   }
 
@@ -272,7 +272,7 @@ export function useNotesWorkspace(
     );
     applyLocalPatch(saved);
     if (!options?.deferSync) {
-      void engineRef.current?.sync();
+      void engineRef.current?.push();
     }
     return saved;
   }
@@ -282,7 +282,7 @@ async function saveNote(note: Note): Promise<Note> {
       activeRepository.localUpsert(note, userId),
     );
     applyLocalPatch(saved);
-    void engineRef.current?.sync();
+    void engineRef.current?.push();
     return saved;
   }
 
@@ -292,14 +292,14 @@ async function saveNote(note: Note): Promise<Note> {
     );
     // Trashing keeps the row (it moves to Trash), so patch rather than remove.
     applyLocalPatch(saved);
-    void engineRef.current?.sync();
+    void engineRef.current?.push();
     return saved;
   }
 
   async function restoreNote(noteId: string): Promise<Note> {
     const saved = await withRepository((activeRepository) => activeRepository.restore(noteId, userId));
     applyLocalPatch(saved);
-    void engineRef.current?.sync();
+    void engineRef.current?.push();
     return saved;
   }
 

@@ -21,6 +21,7 @@ import {
   FileText,
   Folder,
   LoaderCircle,
+  Lock,
   LogOut,
   Menu,
   Monitor,
@@ -236,6 +237,7 @@ function NotesWorkspace({
   const [membersDialog, setMembersDialog] = useState<Workspace | null>(null);
   const [members, setMembers] = useState<WorkspaceMember[]>([]);
   const [inviteEmail, setInviteEmail] = useState("");
+  const [inviteNotice, setInviteNotice] = useState<string | null>(null);
   const [membersBusy, setMembersBusy] = useState(false);
   const [confirmDeleteWs, setConfirmDeleteWs] = useState(false);
   const [confirmDeleteRow, setConfirmDeleteRow] = useState<string | null>(null);
@@ -292,6 +294,13 @@ function NotesWorkspace({
   const [accountOpen, setAccountOpen] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
   const [isDeletingAccount, setIsDeletingAccount] = useState(false);
+  const [changePwOpen, setChangePwOpen] = useState(false);
+  const [currentPw, setCurrentPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [confirmPw, setConfirmPw] = useState("");
+  const [changePwError, setChangePwError] = useState<string | null>(null);
+  const [changePwSuccess, setChangePwSuccess] = useState<string | null>(null);
+  const [changePwBusy, setChangePwBusy] = useState(false);
   const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -1057,6 +1066,7 @@ async function handleDeleteForever() {
     setConfirmDeleteWs(false);
     setMembersDialog(ws);
     setInviteEmail("");
+    setInviteNotice(null);
     setWorkspaceError(null);
     setMembersBusy(true);
     try {
@@ -1070,12 +1080,17 @@ async function handleDeleteForever() {
 
   async function handleInviteMember() {
     if (!client || !membersDialog || !inviteEmail.trim()) return;
+    const targetEmail = inviteEmail.trim().toLowerCase();
     setMembersBusy(true);
     setWorkspaceError(null);
+    setInviteNotice(null);
     try {
-      await inviteWorkspaceMember(client, membersDialog.id, inviteEmail.trim());
+      await inviteWorkspaceMember(client, membersDialog.id, targetEmail);
       setMembers(await listWorkspaceMembers(client, membersDialog.id));
       setInviteEmail("");
+      setInviteNotice(
+        `Invite processed for ${targetEmail}. If they haven't registered on Tether Notes yet, no invite is saved — ask them to sign up first, then invite them again.`,
+      );
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -1486,6 +1501,49 @@ async function handleDeleteForever() {
     } finally {
       setIsDeletingAccount(false);
       setAccountOpen(false);
+    }
+  }
+
+  async function handleChangePasswordSubmit() {
+    if (!client || changePwBusy) return;
+    setChangePwError(null);
+    setChangePwSuccess(null);
+    if (!currentPw) {
+      setChangePwError("Enter your current password.");
+      return;
+    }
+    if (newPw.length < 8) {
+      setChangePwError("Use at least 8 characters for your new password.");
+      return;
+    }
+    if (newPw.length > 128) {
+      setChangePwError("Password cannot exceed 128 characters.");
+      return;
+    }
+    if (newPw !== confirmPw) {
+      setChangePwError("New passwords do not match.");
+      return;
+    }
+    if (newPw === currentPw) {
+      setChangePwError("New password must be different from your current password.");
+      return;
+    }
+    setChangePwBusy(true);
+    try {
+      const { error } = await client.auth.changePassword({
+        currentPassword: currentPw,
+        newPassword: newPw,
+      });
+      if (error) {
+        setChangePwError(error.message);
+        return;
+      }
+      setCurrentPw("");
+      setNewPw("");
+      setConfirmPw("");
+      setChangePwSuccess("Password updated. All other sessions have been signed out.");
+    } finally {
+      setChangePwBusy(false);
     }
   }
 
@@ -1901,7 +1959,9 @@ async function handleDeleteForever() {
         <div className="pin-backdrop" role="dialog" aria-modal="true" aria-label={`Members of ${membersDialog.name}`}>
           <div className="pin-dialog">
             <h2>{membersDialog.name}</h2>
-            <p>Members can read and edit every note in this workspace. Invite by account email.</p>
+            <p>
+              Members can read and edit every note in this workspace. Invite by registered Tether Notes account email — if the recipient hasn&apos;t signed up yet, ask them to create an account first, then invite them again.
+            </p>
             {membersDialog.role === "owner" ? (
               <form
                 onSubmit={(event) => {
@@ -1918,6 +1978,7 @@ async function handleDeleteForever() {
                   value={inviteEmail}
                   onChange={(event) => setInviteEmail(event.target.value)}
                 />
+                {inviteNotice ? <p className="form-message form-success" role="status">{inviteNotice}</p> : null}
                 <div className="pin-actions">
                   <button className="primary-button" type="submit" disabled={membersBusy || !inviteEmail.trim()}>
                     {membersBusy ? "Working…" : "Invite"}
@@ -2104,6 +2165,22 @@ async function handleDeleteForever() {
                 {importError ? <p className="form-error" role="alert">{importError}</p> : null}
                 {onSignOut ? (
                   <>
+                    {client && userId ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAccountOpen(false);
+                          setCurrentPw("");
+                          setNewPw("");
+                          setConfirmPw("");
+                          setChangePwError(null);
+                          setChangePwSuccess(null);
+                          setChangePwOpen(true);
+                        }}
+                      >
+                        <Lock aria-hidden="true" /> Change password…
+                      </button>
+                    ) : null}
                     <button
                       type="button"
                       className="signout-button"
@@ -2265,6 +2342,73 @@ async function handleDeleteForever() {
         onToggleFocusMode={() => setFocusMode((value) => !value)}
         onExportAll={handleExport}
       />
+
+      {changePwOpen ? (
+        <div
+          className="pin-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Change password"
+        >
+          <form
+            className="pin-dialog"
+            onSubmit={(event) => {
+              event.preventDefault();
+              void handleChangePasswordSubmit();
+            }}
+          >
+            <h2>Change password</h2>
+            <p>Changing your password signs out all other devices.</p>
+            <label className="sr-only" htmlFor="cp-current">Current password</label>
+            <input
+              id="cp-current"
+              type="password"
+              autoFocus
+              autoComplete="current-password"
+              placeholder="Current password"
+              value={currentPw}
+              onChange={(event) => setCurrentPw(event.target.value)}
+            />
+            <label className="sr-only" htmlFor="cp-new">New password</label>
+            <input
+              id="cp-new"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              placeholder="New password (min 8 characters)"
+              value={newPw}
+              onChange={(event) => setNewPw(event.target.value)}
+            />
+            <label className="sr-only" htmlFor="cp-confirm">Confirm new password</label>
+            <input
+              id="cp-confirm"
+              type="password"
+              autoComplete="new-password"
+              minLength={8}
+              placeholder="Confirm new password"
+              value={confirmPw}
+              onChange={(event) => setConfirmPw(event.target.value)}
+            />
+            {changePwError ? <p className="form-error" role="alert">{changePwError}</p> : null}
+            {changePwSuccess ? (
+              <p className="form-message form-success" role="status">{changePwSuccess}</p>
+            ) : null}
+            <div className="pin-actions">
+              <button
+                type="button"
+                className="secondary-button"
+                disabled={changePwBusy}
+                onClick={() => setChangePwOpen(false)}
+              >
+                Close
+              </button>
+              <button type="submit" className="primary-button" disabled={changePwBusy}>
+                {changePwBusy ? "Updating…" : "Update password"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </main>
   );
 }

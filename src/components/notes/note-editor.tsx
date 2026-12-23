@@ -46,6 +46,8 @@ import { trashDaysLeft } from "@/lib/notes/trash";
 import type { Note } from "@/lib/notes/types";
 import type { Workspace } from "@/lib/cloudflare/workspaces";
 import { getCloudflareBrowserClient } from "@/lib/cloudflare/client";
+import { getNotesDatabase } from "@/lib/db/database";
+import { NotesRepository, type LockedConflictCopy } from "@/lib/db/repository";
 
 function safeGetSyncClient() {
   try {
@@ -144,6 +146,8 @@ export function NoteEditor({
   const [grants, setGrants] = useState<NoteGrantEntry[]>([]);
   const [grantEmail, setGrantEmail] = useState("");
   const [grantBusy, setGrantBusy] = useState(false);
+  const [grantNotice, setGrantNotice] = useState<string | null>(null);
+  const [lockedConflicts, setLockedConflicts] = useState<LockedConflictCopy[]>([]);
   const [extrasOpen, setExtrasOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
   const [mobileMetaOpen, setMobileMetaOpen] = useState(false);
@@ -254,6 +258,8 @@ export function NoteEditor({
     queueMicrotask(() => {
       setShare(null);
       setShareError(null);
+      setGrantNotice(null);
+      setLockedConflicts([]);
       setPinMode(null);
       setPin("");
       setPinConfirm("");
@@ -312,6 +318,35 @@ export function NoteEditor({
       cancelled = true;
     };
   }, [note, locked]);
+
+  useEffect(() => {
+    if (!note?.id || !note.lockHash || locked) {
+      queueMicrotask(() => setLockedConflicts([]));
+      return;
+    }
+    const targetId = note.id;
+    const load = () => {
+      const db = getNotesDatabase();
+      if (!db) return;
+      void new NotesRepository(db)
+        .listLockedConflictCopies(targetId)
+        .then((items) => {
+          if (activeNoteIdRef.current === targetId) {
+            setLockedConflicts(items);
+          }
+        })
+        .catch(() => {});
+    };
+    load();
+    const onConflict = (event: Event) => {
+      const detail = (event as CustomEvent<{ noteId?: string }>).detail;
+      if (!detail?.noteId || detail.noteId === targetId) {
+        load();
+      }
+    };
+    window.addEventListener("tether:locked-conflict", onConflict);
+    return () => window.removeEventListener("tether:locked-conflict", onConflict);
+  }, [note?.id, note?.lockHash, locked]);
 
   // Sync uncontrolled title input on remote Realtime updates without disrupting active typing.
   const currentNoteTitle = note?.title;
@@ -569,6 +604,7 @@ export function NoteEditor({
 
     setGrantsOpen(true);
     setShareError(null);
+    setGrantNotice(null);
     setGrantBusy(true);
 
     try {
@@ -586,13 +622,23 @@ export function NoteEditor({
     const client = safeGetSyncClient();
     if (!client) return;
 
+    const targetEmail = grantEmail.trim().toLowerCase();
     setGrantBusy(true);
     setShareError(null);
+    setGrantNotice(null);
 
     try {
-      await grantNoteToEmail(client, note.id, grantEmail);
-      setGrants(await listNoteGrants(client, note.id));
+      await grantNoteToEmail(client, note.id, targetEmail);
+      const updatedGrants = await listNoteGrants(client, note.id);
+      setGrants(updatedGrants);
       setGrantEmail("");
+      if (updatedGrants.some((g) => g.email.toLowerCase() === targetEmail)) {
+        setGrantNotice(`Shared with ${targetEmail}.`);
+      } else {
+        setGrantNotice(
+          `Could not add ${targetEmail} — the recipient must sign up for a Tether Notes account first, then share again.`,
+        );
+      }
     } catch (error) {
       setShareError(error instanceof Error ? error.message : String(error));
     } finally {
@@ -885,6 +931,63 @@ export function NoteEditor({
             </div>
           ) : null}
 
+          {!locked && lockedConflicts.length > 0 ? (
+            <div className="storage-error" role="status">
+              <span>
+                A conflicting locked edit from another device was saved locally ({lockedConflicts.length}).
+              </span>
+              {onDuplicate ? (
+                <button
+                  type="button"
+                  onClick={() => {
+                    const conflict = lockedConflicts[0];
+                    const cached = note ? unlockedKeysRef.current[note.id] : undefined;
+                    if (!conflict || !cached) return;
+                    void (async () => {
+                      const plain = isEncryptedBody(conflict.body)
+                        ? await decryptBodyWithKey(conflict.body, cached.key, conflict.id)
+                        : conflict.body;
+                      if (plain === null) {
+                        setShareError("Could not decrypt conflict copy with current PIN.");
+                        return;
+                      }
+                      onDuplicate(plain);
+                      const db = getNotesDatabase();
+                      if (db && note) {
+                        await new NotesRepository(db).dismissLockedConflictCopy(
+                          note.id,
+                          conflict.conflictId,
+                        );
+                        setLockedConflicts((prev) =>
+                          prev.filter((item) => item.conflictId !== conflict.conflictId),
+                        );
+                      }
+                    })();
+                  }}
+                >
+                  Open as new note
+                </button>
+              ) : null}
+              <button
+                type="button"
+                onClick={() => {
+                  const conflict = lockedConflicts[0];
+                  const db = getNotesDatabase();
+                  if (!conflict || !db || !note) return;
+                  void new NotesRepository(db)
+                    .dismissLockedConflictCopy(note.id, conflict.conflictId)
+                    .then(() => {
+                      setLockedConflicts((prev) =>
+                        prev.filter((item) => item.conflictId !== conflict.conflictId),
+                      );
+                    });
+                }}
+              >
+                Dismiss
+              </button>
+            </div>
+          ) : null}
+
           {locked ? (
             <div className="lock-overlay">
               <Lock aria-hidden="true" />
@@ -974,7 +1077,9 @@ export function NoteEditor({
             <div className="pin-backdrop" role="dialog" aria-modal="true" aria-label="Share with users">
               <div className="pin-dialog">
                 <h2>Share with a user</h2>
-                <p>Enter an account email. They can read this note (read-only); nobody else can.</p>
+                <p>
+                  Enter a registered Tether Notes account email. They can read this note (read-only). If they haven&apos;t signed up yet, ask them to register first, then share again.
+                </p>
                 <form
                   onSubmit={(event) => {
                     event.preventDefault();
@@ -992,6 +1097,7 @@ export function NoteEditor({
                     placeholder="name@example.com"
                   />
                   {shareError ? <p className="form-error" role="alert">{shareError}</p> : null}
+                  {grantNotice ? <p className="form-message form-success" role="status">{grantNotice}</p> : null}
                   <div className="pin-actions">
                     <button className="secondary-button" type="button" onClick={() => setGrantsOpen(false)}>Close</button>
                     <button className="primary-button" type="submit" disabled={grantBusy || !grantEmail.trim()}>
