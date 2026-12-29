@@ -264,9 +264,21 @@ export default function MiniPage() {
       setSession(next);
       setSessionReady(true);
     });
+    let authChannel: BroadcastChannel | null = null;
+    if (typeof BroadcastChannel !== "undefined") {
+      authChannel = new BroadcastChannel("tether-auth");
+      authChannel.onmessage = (event: MessageEvent<{ type?: string }>) => {
+        if (!active) return;
+        if (event.data?.type === "SIGNING_OUT") {
+          setSession(null);
+          setSessionReady(true);
+        }
+      };
+    }
     return () => {
       active = false;
       data.subscription.unsubscribe();
+      authChannel?.close();
     };
   }, []);
 

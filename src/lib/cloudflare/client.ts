@@ -363,6 +363,12 @@ export class CloudflareTetherClient {
       }
     },
 
+    clearLocalSession: (): void => {
+      this.verifiedSessionToken = null;
+      this.setActiveSession(null);
+      this.emitAuth("SIGNED_OUT", null);
+    },
+
     signOut: async (options?: { scope?: "global" | "local" | "others" }): Promise<{
       error: Error | null;
     }> => {
@@ -481,16 +487,18 @@ export class CloudflareTetherClient {
     adminResetPassword: async ({
       email,
       newPassword,
+      currentPassword,
     }: {
       email: string;
       newPassword: string;
+      currentPassword: string;
     }): Promise<{ email: string | null; error: Error | null }> => {
       try {
         const res = await this.request<{ ok: boolean; email?: string }>(
           "/api/admin/reset-password",
           {
             method: "POST",
-            body: JSON.stringify({ email, newPassword }),
+            body: JSON.stringify({ email, newPassword, currentPassword }),
           },
           true,
         );
@@ -565,11 +573,17 @@ export class CloudflareTetherClient {
       }
     },
 
-    adminDeleteUser: async (userId: string): Promise<{ error: Error | null }> => {
+    adminDeleteUser: async (
+      userId: string,
+      currentPassword: string,
+    ): Promise<{ error: Error | null }> => {
       try {
         await this.request<{ ok: boolean }>(
           `/api/admin/users/${encodeURIComponent(userId)}`,
-          { method: "DELETE" },
+          {
+            method: "DELETE",
+            body: JSON.stringify({ currentPassword }),
+          },
           true,
         );
         return { error: null };

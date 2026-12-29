@@ -45,6 +45,8 @@ function json(request, data, status = 200) {
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Content-Type-Options": "nosniff",
       ...corsHeadersFor(request),
     },
   });
@@ -481,7 +483,7 @@ async function deleteUserAccountData(env, targetUserId, targetEmail) {
     env.DB.prepare(
       `UPDATE note_attachments
        SET user_id = (SELECT user_id FROM notes WHERE notes.id = note_attachments.note_id)
-       WHERE user_id = ? AND note_id IN (SELECT id FROM notes WHERE user_id != ?)`,
+       WHERE user_id = ? AND EXISTS (SELECT 1 FROM notes n WHERE n.id = note_attachments.note_id AND n.user_id != ?)`,
     ).bind(targetUserId, targetUserId),
     env.DB.prepare("DELETE FROM workspace_invites WHERE email = ?").bind(
       String(targetEmail || "").toLowerCase(),
@@ -838,29 +840,38 @@ export default {
           const appOrigin = String(env.APP_ORIGIN || "https://tethernotes.me").trim().replace(/\/+$/u, "");
           const fromAddr = String(env.RESET_EMAIL_FROM || "Tether Notes <noreply@tethernotes.me>").trim();
           const resetUrl = `${appOrigin}/?reset=${rawToken}`;
-          const emailRes = await fetch("https://api.resend.com/emails", {
-            method: "POST",
-            headers: {
-              Authorization: `Bearer ${resendKey}`,
-              "Content-Type": "application/json",
-            },
-            body: JSON.stringify({
-              from: fromAddr,
-              to: [user.email],
-              subject: "Reset your Tether Notes password",
-              text: [
-                "A password reset was requested for your Tether Notes account.",
-                "",
-                `Open this link to set a new password (expires in 15 minutes):`,
-                resetUrl,
-                "",
-                `Or paste this reset code in the app (Desktop / Mobile):`,
-                rawToken,
-                "",
-                "If you did not request this, you can ignore this email.",
-              ].join("\n"),
-            }),
-          });
+          let emailRes;
+          try {
+            emailRes = await fetch("https://api.resend.com/emails", {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${resendKey}`,
+                "Content-Type": "application/json",
+              },
+              body: JSON.stringify({
+                from: fromAddr,
+                to: [user.email],
+                subject: "Reset your Tether Notes password",
+                text: [
+                  "A password reset was requested for your Tether Notes account.",
+                  "",
+                  `Open this link to set a new password (expires in 15 minutes):`,
+                  resetUrl,
+                  "",
+                  `Or paste this reset code in the app (Desktop / Mobile):`,
+                  rawToken,
+                  "",
+                  "If you did not request this, you can ignore this email.",
+                ].join("\n"),
+              }),
+            });
+          } catch {
+            await env.DB.prepare("DELETE FROM password_resets WHERE token_hash = ?")
+              .bind(tokenHash)
+              .run()
+              .catch(() => {});
+            return errorJson(request, "Failed to send password reset email. Please try again later.", 502);
+          }
           if (!emailRes.ok) {
             await env.DB.prepare("DELETE FROM password_resets WHERE token_hash = ?")
               .bind(tokenHash)
@@ -1045,6 +1056,8 @@ export default {
         const email = String(parsed.data?.email || "").trim().toLowerCase();
         const newPassword =
           typeof parsed.data?.newPassword === "string" ? parsed.data.newPassword : "";
+        const currentPassword =
+          typeof parsed.data?.currentPassword === "string" ? parsed.data.currentPassword : "";
         if (!email || email.length > 254 || !EMAIL_RE.test(email)) {
           return errorJson(request, "Valid email is required.", 400);
         }
@@ -1054,11 +1067,23 @@ export default {
         if (newPassword.length > 128) {
           return errorJson(request, "Password cannot exceed 128 characters.", 400);
         }
+        if (!currentPassword) {
+          return errorJson(request, "Current password is required.", 403);
+        }
+        const actorRow = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
+          .bind(auth.user.id)
+          .first();
+        if (!actorRow || !(await verifyPassword(currentPassword, actorRow.password_hash))) {
+          return errorJson(request, "Current password is incorrect.", 403);
+        }
         const target = await env.DB.prepare("SELECT id, email FROM users WHERE email = ?")
           .bind(email)
           .first();
         if (!target) {
           return errorJson(request, "No account is registered with that email.", 404);
+        }
+        if (isSiteOwner(env, target.id)) {
+          return errorJson(request, "Site owner accounts cannot be reset here.", 403);
         }
         const newHash = await hashPassword(newPassword);
         await env.DB.batch([
@@ -1078,6 +1103,10 @@ export default {
           return rateLimitJson(request, "Too many requests. Please wait.", listRl.retryAfter);
         }
         const nowIso = new Date().toISOString();
+        const limitParam = Number.parseInt(url.searchParams.get("limit") || "200", 10);
+        const offsetParam = Number.parseInt(url.searchParams.get("offset") || "0", 10);
+        const limit = Number.isFinite(limitParam) ? Math.max(1, Math.min(500, limitParam)) : 200;
+        const offset = Number.isFinite(offsetParam) ? Math.max(0, offsetParam) : 0;
         const res = await env.DB.prepare(
           `SELECT
              u.id,
@@ -1087,9 +1116,10 @@ export default {
              (SELECT COUNT(*) FROM workspace_members wm WHERE wm.user_id = u.id) AS workspace_count,
              (SELECT COUNT(*) FROM sessions s WHERE s.user_id = u.id AND s.expires_at > ?) AS active_sessions
            FROM users u
-           ORDER BY u.created_at DESC`,
+           ORDER BY u.created_at DESC
+           LIMIT ? OFFSET ?`,
         )
-          .bind(nowIso)
+          .bind(nowIso, limit, offset)
           .all();
         const users = (res.results || []).map((row) => ({
           id: row.id,
@@ -1209,6 +1239,22 @@ export default {
         const delRl = await checkD1RateLimit(env, "admin-users-delete", auth.user.id, 30, 3600);
         if (!delRl.allowed) {
           return rateLimitJson(request, "Too many delete requests. Please wait.", delRl.retryAfter);
+        }
+        const parsedDel = await readBoundedJson(request, MAX_JSON_SMALL_BYTES);
+        if (parsedDel.status === 413) return errorJson(request, "Payload too large", 413);
+        if (parsedDel.status === 400 || !isPlainObject(parsedDel.data)) {
+          return errorJson(request, "Current password is required.", 403);
+        }
+        const currentPassword =
+          typeof parsedDel.data?.currentPassword === "string" ? parsedDel.data.currentPassword : "";
+        if (!currentPassword) {
+          return errorJson(request, "Current password is required.", 403);
+        }
+        const actorRow = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
+          .bind(auth.user.id)
+          .first();
+        if (!actorRow || !(await verifyPassword(currentPassword, actorRow.password_hash))) {
+          return errorJson(request, "Current password is incorrect.", 403);
         }
         const target = await env.DB.prepare("SELECT id, email FROM users WHERE id = ?")
           .bind(targetId)
@@ -1346,8 +1392,8 @@ export default {
             .map((s) => s.trim())
             .filter((s) => UUID_RE.test(s));
           const uniqueIds = Array.from(new Set(rawIds));
-          if (uniqueIds.length > 100) {
-            return errorJson(request, "Too many note IDs requested (max 100)", 400);
+          if (uniqueIds.length > 90) {
+            return errorJson(request, "Too many note IDs requested (max 90)", 400);
           }
           if (uniqueIds.length === 0) {
             return json(request, {
@@ -1494,7 +1540,9 @@ export default {
           return errorJson(request, "Invalid deleted timestamp", 400);
         }
 
-        const lockHash = row.lock_hash ?? null;
+        const rawLockHash = row.lock_hash ?? null;
+        const lockHash =
+          typeof rawLockHash === "string" && rawLockHash.trim() === "" ? null : rawLockHash;
         if (lockHash !== null && (typeof lockHash !== "string" || lockHash.length > 256)) {
           return errorJson(request, "Invalid lock hash", 400);
         }
@@ -1698,7 +1746,6 @@ export default {
           };
           if (
             noteContentMatches(current, incomingCandidate) ||
-            current.updated_at === updatedAt ||
             Boolean(operationId && current.last_op_id === operationId)
           ) {
             return json(request, { note: serializeNoteRow(current) });
@@ -2704,6 +2751,16 @@ export default {
         if (Number(userUsageRow?.total_bytes ?? 0) + file.size > MAX_USER_ATTACHMENT_BYTES) {
           return errorJson(request, "Account attachment storage quota exceeded (200 MB)", 413);
         }
+        if (noteOwnerId !== auth.user.id) {
+          const ownerUsageRow = await env.DB.prepare(
+            "SELECT COALESCE(SUM(a.size_bytes), 0) AS total_bytes FROM note_attachments a JOIN notes n ON n.id = a.note_id WHERE n.user_id = ?",
+          )
+            .bind(noteOwnerId)
+            .first();
+          if (Number(ownerUsageRow?.total_bytes ?? 0) + file.size > MAX_USER_ATTACHMENT_BYTES) {
+            return errorJson(request, "Note owner attachment storage quota exceeded (200 MB)", 413);
+          }
+        }
 
         const safeName = sanitizeFileName(rawName);
         const contentType = safeAttachmentMime(file.type, safeName);
@@ -2743,11 +2800,25 @@ export default {
             )
             .run();
           if (Number(insertRes?.meta?.changes ?? 0) === 0) {
-            await env.ATTACHMENTS_KV.delete(`att:${attPath}`).catch(() => {});
+            try {
+              await env.ATTACHMENTS_KV.delete(`att:${attPath}`);
+            } catch {
+              await env.DB.prepare("INSERT OR IGNORE INTO kv_delete_queue (path, created_at) VALUES (?, ?)")
+                .bind(attPath, now)
+                .run()
+                .catch(() => {});
+            }
             return errorJson(request, "Attachment quota exceeded", 413);
           }
         } catch (dbErr) {
-          await env.ATTACHMENTS_KV.delete(`att:${attPath}`).catch(() => {});
+          try {
+            await env.ATTACHMENTS_KV.delete(`att:${attPath}`);
+          } catch {
+            await env.DB.prepare("INSERT OR IGNORE INTO kv_delete_queue (path, created_at) VALUES (?, ?)")
+              .bind(attPath, now)
+              .run()
+              .catch(() => {});
+          }
           throw dbErr;
         }
         if (Math.random() < 0.05) {
@@ -2853,5 +2924,17 @@ export default {
       console.error("Worker unhandled error:", err);
       return errorJson(request, "Internal server error", 500);
     }
+  },
+  async scheduled(_event, env) {
+    const nowIso = new Date().toISOString();
+    const nowEpoch = Math.floor(Date.now() / 1000);
+    await drainKvDeleteQueue(env, MAX_KV_DELETE_BATCH).catch((e) =>
+      console.warn("scheduled kv drain failed:", e?.message || e),
+    );
+    await env.DB.batch([
+      env.DB.prepare("DELETE FROM sessions WHERE expires_at <= ?").bind(nowIso),
+      env.DB.prepare("DELETE FROM password_resets WHERE expires_at <= ?").bind(nowIso),
+      env.DB.prepare("DELETE FROM rate_limits WHERE reset_at <= ?").bind(nowEpoch),
+    ]).catch((e) => console.warn("scheduled cleanup failed:", e?.message || e));
   },
 };

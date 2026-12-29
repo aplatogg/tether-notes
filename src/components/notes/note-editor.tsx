@@ -82,7 +82,7 @@ interface NoteEditorProps {
   onChange: (changes: Partial<Note>) => void;
   onCommitNoteBody?: (noteId: string, body: string) => void;
   onSave: () => void;
-  onDuplicate?: (decryptedBody?: string) => void;
+  onDuplicate?: (decryptedBody?: string) => Promise<boolean> | boolean | void;
   onTogglePin: () => void;
   onToggleArchive: () => void;
   onDelete: () => void;
@@ -325,6 +325,7 @@ export function NoteEditor({
       return;
     }
     const targetId = note.id;
+    queueMicrotask(() => setGrants([]));
     const load = () => {
       const db = getNotesDatabase();
       if (!db) return;
@@ -602,15 +603,22 @@ export function NoteEditor({
       return;
     }
 
+    const targetNoteId = note.id;
+    setGrants([]);
     setGrantsOpen(true);
     setShareError(null);
     setGrantNotice(null);
     setGrantBusy(true);
 
     try {
-      setGrants(await listNoteGrants(client, note.id));
+      const fetched = await listNoteGrants(client, targetNoteId);
+      if (activeNoteIdRef.current === targetNoteId) {
+        setGrants(fetched);
+      }
     } catch (error) {
-      setShareError(error instanceof Error ? error.message : String(error));
+      if (activeNoteIdRef.current === targetNoteId) {
+        setShareError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       setGrantBusy(false);
     }
@@ -951,7 +959,8 @@ export function NoteEditor({
                         setShareError("Could not decrypt conflict copy with current PIN.");
                         return;
                       }
-                      onDuplicate(plain);
+                      const created = await onDuplicate(plain);
+                      if (created === false) return;
                       const db = getNotesDatabase();
                       if (db && note) {
                         await new NotesRepository(db).dismissLockedConflictCopy(

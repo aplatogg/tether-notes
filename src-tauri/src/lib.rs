@@ -550,6 +550,11 @@ fn create_mini_window(app: &tauri::AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
+#[tauri::command]
+fn confirm_exit(app: tauri::AppHandle) {
+    app.exit(0);
+}
+
 fn show_or_create_main_window(app: &tauri::AppHandle) {
     if let Some(window) = app.get_webview_window(MAIN_LABEL) {
         let _ = window.show();
@@ -587,9 +592,17 @@ pub fn run() {
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
                 if window.label() == MAIN_LABEL {
-                    // Closing the main window must exit the app cleanly; otherwise the
-                    // hidden quick-capture ("mini") window keeps the process alive.
-                    window.app_handle().exit(0);
+                    // Ask the frontend to flush any unsaved draft/encryption before exiting,
+                    // with a 2s fallback so closing can never hang if the webview is unresponsive.
+                    if let WindowEvent::CloseRequested { api, .. } = event {
+                        api.prevent_close();
+                        let _ = window.emit("tether://request-close", ());
+                        let app_handle = window.app_handle().clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(2000));
+                            app_handle.exit(0);
+                        });
+                    }
                 } else if window.label() == MINI_LABEL {
                     if let WindowEvent::CloseRequested { api, .. } = event {
                         api.prevent_close();
@@ -618,7 +631,8 @@ pub fn run() {
             save_local_backup,
             clear_local_backups,
             copy_to_clipboard,
-            open_external
+            open_external,
+            confirm_exit
         ])
         .setup(|app| {
             show_or_create_main_window(app.handle());

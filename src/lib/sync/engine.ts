@@ -682,11 +682,48 @@ async stop(): Promise<void> {
                 workspaceId: null,
                 updatedAt: new Date(bumpedMs).toISOString(),
               };
+              const mutOpts = {
+                baseUpdatedAt: mutation.baseUpdatedAt,
+                operationId: mutation.operationId,
+                priorOperationIds: mutation.priorOperationIds,
+              };
               const rawRescue =
                 mutation.kind === "delete"
-                  ? await this.adapter.softDelete(rescuedPayload)
-                  : await this.adapter.upsert(rescuedPayload);
-              const { note: serverNote } = unwrapMutationResult(rawRescue);
+                  ? await this.adapter.softDelete(rescuedPayload, mutOpts)
+                  : await this.adapter.upsert(rescuedPayload, mutOpts);
+              const { note: serverNote, conflict } = unwrapMutationResult(rawRescue);
+              if (conflict && serverNote) {
+                const taggedConflictServer: Note = { ...serverNote, userId: this.userId };
+                const resolved = await this.repository.resolveMutationConflict(
+                  mutation.noteId,
+                  mutation.operationId,
+                  taggedConflictServer,
+                  this.userId,
+                );
+                if (resolved.outcome !== "skipped") {
+                  if (this.lastPull) {
+                    const idx = this.lastPull.findIndex((item) => item.id === taggedConflictServer.id);
+                    if (idx >= 0) {
+                      this.lastPull[idx] = taggedConflictServer;
+                    } else {
+                      this.lastPull.push(taggedConflictServer);
+                    }
+                  }
+                  for (const listener of this.remoteListeners) {
+                    listener({ type: "note", note: taggedConflictServer });
+                  }
+                  if (resolved.conflictNote) {
+                    if (this.lastPull) {
+                      this.lastPull.push(resolved.conflictNote);
+                    }
+                    for (const listener of this.remoteListeners) {
+                      listener({ type: "note", note: resolved.conflictNote });
+                    }
+                    this.resyncNeeded = true;
+                  }
+                }
+                continue;
+              }
               const rescueCompletion = await this.repository.completeMutation(
                 mutation.noteId,
                 mutation.operationId,

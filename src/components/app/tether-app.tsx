@@ -309,6 +309,24 @@ function NotesWorkspace({
   const [deleteAcctPw, setDeleteAcctPw] = useState("");
   const [deleteAcctError, setDeleteAcctError] = useState<string | null>(null);
   const [adminUsersOpen, setAdminUsersOpen] = useState(false);
+  const [creatingWorkspaceBusy, setCreatingWorkspaceBusy] = useState(false);
+  const membersDialogTargetRef = useRef<string | null>(null);
+
+  const closeChangePwDialog = () => {
+    setChangePwOpen(false);
+    setCurrentPw("");
+    setNewPw("");
+    setConfirmPw("");
+    setChangePwError(null);
+    setChangePwSuccess(null);
+  };
+
+  const closeDeleteAcctDialog = () => {
+    setDeleteAcctOpen(false);
+    setDeleteAcctConfirm("");
+    setDeleteAcctPw("");
+    setDeleteAcctError(null);
+  };
   const [settingPinOpen, setSettingPinOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [focusMode, setFocusMode] = useState(false);
@@ -839,13 +857,41 @@ function NotesWorkspace({
     }
   }
 
-  async function handleDuplicate(decryptedBody?: string) {
-    if (!activeDraft) return;
+  useEffect(() => {
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const [{ listen }, { invoke }] = await Promise.all([
+          import("@tauri-apps/api/event"),
+          import("@tauri-apps/api/core"),
+        ]);
+        if (cancelled) return;
+        unlisten = await listen("tether://request-close", async () => {
+          await Promise.race([
+            flushCurrentDraft().catch(() => {}),
+            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+          ]);
+          await invoke("confirm_exit").catch(() => {});
+        });
+      } catch {
+        // ignore outside Tauri runtime
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, []);
+
+  async function handleDuplicate(decryptedBody?: string): Promise<boolean> {
+    if (!activeDraft) return false;
     if (activeDraft.lockHash) {
       const ok = window.confirm(
         "Duplicate this locked note as an unlocked copy in Personal? You can lock the copy with a PIN afterward.",
       );
-      if (!ok) return;
+      if (!ok) return false;
     }
     await flushCurrentDraft();
 
@@ -869,8 +915,10 @@ function NotesWorkspace({
       setDraft(saved);
       setDirtyState(false);
       setMobilePane("editor");
+      return true;
     } catch {
       // The workspace surfaces storage errors.
+      return false;
     }
   }
 
@@ -1070,8 +1118,9 @@ async function handleDeleteForever() {
   }
 
   async function handleCreateWorkspace() {
-    if (!client || !newWorkspaceName.trim()) return;
+    if (!client || !newWorkspaceName.trim() || creatingWorkspaceBusy) return;
     setWorkspaceError(null);
+    setCreatingWorkspaceBusy(true);
     try {
       const id = await createWorkspace(client, newWorkspaceName.trim());
       const list = await listMyWorkspaces(client);
@@ -1082,21 +1131,30 @@ async function handleDeleteForever() {
       handleWorkspaceSelect(id);
     } catch (error) {
       setWorkspaceError(error instanceof Error ? error.message : String(error));
+    } finally {
+      setCreatingWorkspaceBusy(false);
     }
   }
 
   async function openMembersDialog(ws: Workspace) {
     if (!client) return;
+    membersDialogTargetRef.current = ws.id;
     setConfirmDeleteWs(false);
+    setMembers([]);
     setMembersDialog(ws);
     setInviteEmail("");
     setInviteNotice(null);
     setWorkspaceError(null);
     setMembersBusy(true);
     try {
-      setMembers(await listWorkspaceMembers(client, ws.id));
+      const fetched = await listWorkspaceMembers(client, ws.id);
+      if (membersDialogTargetRef.current === ws.id) {
+        setMembers(fetched);
+      }
     } catch (error) {
-      setWorkspaceError(error instanceof Error ? error.message : String(error));
+      if (membersDialogTargetRef.current === ws.id) {
+        setWorkspaceError(error instanceof Error ? error.message : String(error));
+      }
     } finally {
       setMembersBusy(false);
     }
@@ -1444,20 +1502,23 @@ async function handleDeleteForever() {
     if (event.key === "Escape") {
       if (event.defaultPrevented) return;
       if (changePwOpen && !changePwBusy) {
-        setChangePwOpen(false);
+        closeChangePwDialog();
         return;
       }
       if (deleteAcctOpen && !isDeletingAccount) {
-        setDeleteAcctOpen(false);
+        closeDeleteAcctDialog();
         return;
       }
       if (adminUsersOpen) {
-        setAdminUsersOpen(false);
+        return;
+      }
+      if (membersDialog && membersBusy) {
         return;
       }
       if (paletteOpen || accountOpen || membersDialog || wsMenu) {
         setPaletteOpen(false);
         setAccountOpen(false);
+        membersDialogTargetRef.current = null;
         setMembersDialog(null);
         setConfirmDeleteWs(false);
         setWsMenu(null);
@@ -1694,13 +1755,14 @@ async function handleDeleteForever() {
                   <button
                     className="primary-button"
                     type="submit"
-                    disabled={!newWorkspaceName.trim()}
+                    disabled={!newWorkspaceName.trim() || creatingWorkspaceBusy}
                   >
-                    Create
+                    {creatingWorkspaceBusy ? "Creating…" : "Create"}
                   </button>
                   <button
                     className="secondary-button"
                     type="button"
+                    disabled={creatingWorkspaceBusy}
                     onClick={() => setCreatingWorkspace(false)}
                   >
                     Cancel
@@ -2370,7 +2432,7 @@ async function handleDeleteForever() {
                 })();
               }}
               onSave={flushCurrentDraft}
-              onDuplicate={(decryptedBody) => void handleDuplicate(decryptedBody)}
+              onDuplicate={(decryptedBody) => handleDuplicate(decryptedBody)}
               onTogglePin={handleTogglePin}
               onToggleArchive={handleToggleArchive}
               onDelete={() => void handleDelete()}
@@ -2463,7 +2525,7 @@ async function handleDeleteForever() {
                 type="button"
                 className="secondary-button"
                 disabled={changePwBusy}
-                onClick={() => setChangePwOpen(false)}
+                onClick={closeChangePwDialog}
               >
                 Close
               </button>
@@ -2518,7 +2580,7 @@ async function handleDeleteForever() {
                 type="button"
                 className="secondary-button"
                 disabled={isDeletingAccount}
-                onClick={() => setDeleteAcctOpen(false)}
+                onClick={closeDeleteAcctDialog}
               >
                 Cancel
               </button>
@@ -2534,9 +2596,9 @@ async function handleDeleteForever() {
         </div>
       ) : null}
 
-      {isSiteOwner && client && userId ? (
+      {adminUsersOpen && isSiteOwner && client && userId ? (
         <AdminUsersModal
-          open={adminUsersOpen}
+          open
           onClose={() => setAdminUsersOpen(false)}
           client={client}
           currentUserId={userId}
@@ -2604,6 +2666,51 @@ function CloudWorkspace({
   const [accountTransition, setAccountTransition] = useState<"signing-out" | "deleting" | null>(null);
   const adapter = useMemo(() => createCloudflareSyncAdapter(client), [client]);
 
+  const lastSignedInUserIdRef = useRef<string | null>(null);
+  const cleanupHandledRef = useRef(false);
+
+  async function cleanupLocalSessionData(
+    targetUserId: string,
+    opts: { confirmOnPendingOutbox?: boolean } = {},
+  ): Promise<void> {
+    clearAiConfig();
+    clearPlainTextCache();
+    clearCachedWorkspaces(targetUserId);
+    try {
+      globalThis.localStorage?.removeItem("tether-reminders-fired");
+    } catch {
+      // ignore storage errors
+    }
+    try {
+      await clearBackupDirectory();
+    } catch {
+      // ignore backup handle cleanup errors
+    }
+    try {
+      const database = getNotesDatabase();
+      if (database) {
+        const repository = new NotesRepository(database);
+        let shouldWipe = true;
+        if (opts.confirmOnPendingOutbox) {
+          const pending = await repository.listOutbox(targetUserId);
+          shouldWipe =
+            pending.length === 0 ||
+            window.confirm(
+              `${pending.length} offline note change(s) have not synced yet. Clear local device cache anyway?`,
+            );
+        }
+        if (shouldWipe) {
+          await repository.clearUserData(targetUserId);
+          await clearLocalDesktopBackups(targetUserId);
+        }
+      } else {
+        await clearLocalDesktopBackups(targetUserId);
+      }
+    } catch {
+      // ignore IndexedDB/desktop cleanup errors so sign-out cannot hang
+    }
+  }
+
   useEffect(() => {
     let active = true;
     const timeout = window.setTimeout(() => {
@@ -2622,6 +2729,7 @@ function CloudWorkspace({
           return;
         }
         setAuthError(null);
+        lastSignedInUserIdRef.current = data.session?.user?.id ?? null;
         setSession(data.session);
       })
       .catch((error: unknown) => {
@@ -2630,8 +2738,13 @@ function CloudWorkspace({
         setAuthError(error instanceof Error ? error.message : String(error));
       });
 
-    const { data } = client.auth.onAuthStateChange((_event, nextSession) => {
+    const { data } = client.auth.onAuthStateChange((event, nextSession) => {
       if (!active) return;
+      const prevUserId = lastSignedInUserIdRef.current;
+      lastSignedInUserIdRef.current = nextSession?.user?.id ?? null;
+      if (event === "SIGNED_OUT" && prevUserId && !cleanupHandledRef.current) {
+        void cleanupLocalSessionData(prevUserId);
+      }
       setAuthError(null);
       setSession(nextSession);
     });
@@ -2695,42 +2808,30 @@ function CloudWorkspace({
       client={client}
       onSignOut={async () => {
         const currentUserId = session.user.id;
-        // Unmount <NotesWorkspace> first so SyncEngine, mirror timers, and
-        // unmount handlers stop before wiping IndexedDB and desktop backups.
+        cleanupHandledRef.current = true;
         setAccountTransition("signing-out");
-        await new Promise((resolve) => window.setTimeout(resolve, 60));
-        clearAiConfig();
-        clearPlainTextCache();
-        clearCachedWorkspaces(currentUserId);
-        try {
-          globalThis.localStorage?.removeItem("tether-reminders-fired");
-        } catch {
-          // ignore storage errors
-        }
-        await clearBackupDirectory();
-
-        const database = getNotesDatabase();
-        if (database) {
-          const repository = new NotesRepository(database);
-          const pending = await repository.listOutbox(currentUserId);
-          const shouldWipe =
-            pending.length === 0 ||
-            window.confirm(
-              `${pending.length} offline note change(s) have not synced yet. Clear local device cache anyway?`,
-            );
-          if (shouldWipe) {
-            await repository.clearUserData(currentUserId);
-            await clearLocalDesktopBackups(currentUserId);
+        if (typeof BroadcastChannel !== "undefined") {
+          try {
+            const ch = new BroadcastChannel("tether-auth");
+            ch.postMessage({ type: "SIGNING_OUT", userId: currentUserId });
+            ch.close();
+          } catch {
+            // ignore broadcast errors
           }
         }
+        await new Promise((resolve) => window.setTimeout(resolve, 60));
         try {
           const { error } = await client.auth.signOut();
           if (error) {
-            await client.auth.signOut({ scope: "local" });
+            client.auth.clearLocalSession();
           }
         } catch {
-          await client.auth.signOut({ scope: "local" });
+          client.auth.clearLocalSession();
+        }
+        try {
+          await cleanupLocalSessionData(currentUserId, { confirmOnPendingOutbox: true });
         } finally {
+          cleanupHandledRef.current = false;
           setAccountTransition(null);
         }
       }}
@@ -2740,25 +2841,25 @@ function CloudWorkspace({
           method: "DELETE",
           body: JSON.stringify({ password }),
         });
+        cleanupHandledRef.current = true;
         setAccountTransition("deleting");
+        if (typeof BroadcastChannel !== "undefined") {
+          try {
+            const ch = new BroadcastChannel("tether-auth");
+            ch.postMessage({ type: "SIGNING_OUT", userId: currentUserId });
+            ch.close();
+          } catch {
+            // ignore broadcast errors
+          }
+        }
         await new Promise((resolve) => window.setTimeout(resolve, 60));
-        clearAiConfig();
-        clearPlainTextCache();
-        clearCachedWorkspaces(currentUserId);
         try {
-          globalThis.localStorage?.removeItem("tether-reminders-fired");
-        } catch {
-          // ignore storage errors
+          await cleanupLocalSessionData(currentUserId);
+        } finally {
+          client.auth.clearLocalSession();
+          cleanupHandledRef.current = false;
+          setAccountTransition(null);
         }
-        await clearBackupDirectory();
-        const database = getNotesDatabase();
-        if (database) {
-          const repository = new NotesRepository(database);
-          await repository.clearUserData(currentUserId);
-        }
-        await clearLocalDesktopBackups(currentUserId);
-        await client.auth.signOut({ scope: "local" });
-        setAccountTransition(null);
       }}
     />
   );

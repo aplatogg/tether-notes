@@ -46,8 +46,10 @@ export function AdminUsersModal({
   const [resetTargetId, setResetTargetId] = useState<string | null>(null);
   const [resetPw, setResetPw] = useState("");
   const [resetConfirm, setResetConfirm] = useState("");
+  const [resetAdminPw, setResetAdminPw] = useState("");
   const [rowBusyId, setRowBusyId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deleteAdminPw, setDeleteAdminPw] = useState("");
 
   async function loadUsers() {
     setLoading(true);
@@ -65,21 +67,54 @@ export function AdminUsersModal({
   }
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      setError(null);
+      setStatus(null);
+      setCreateOpen(false);
+      setCreateEmail("");
+      setCreatePw("");
+      setCreateConfirm("");
+      setResetTargetId(null);
+      setResetPw("");
+      setResetConfirm("");
+      setResetAdminPw("");
+      setConfirmDeleteId(null);
+      setDeleteAdminPw("");
+      return;
+    }
     let active = true;
+    setLoading(true);
+    setError(null);
+    setStatus(null);
     void (async () => {
-      const res = await client.auth.adminListUsers();
-      if (!active) return;
-      if (res.error) {
-        setError(res.error.message);
-      } else {
-        setUsers(res.users);
+      try {
+        const res = await client.auth.adminListUsers();
+        if (!active) return;
+        if (res.error) {
+          setError(res.error.message);
+        } else {
+          setUsers(res.users);
+        }
+      } finally {
+        if (active) setLoading(false);
       }
     })();
     return () => {
       active = false;
     };
   }, [open, client]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !createBusy && !rowBusyId) {
+        event.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [open, createBusy, rowBusyId, onClose]);
 
   const filteredUsers = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -132,6 +167,10 @@ export function AdminUsersModal({
     if (rowBusyId) return;
     setError(null);
     setStatus(null);
+    if (!resetAdminPw) {
+      setError("Enter your current password to confirm.");
+      return;
+    }
     if (resetPw.length < 8) {
       setError("New password must be at least 8 characters.");
       return;
@@ -149,6 +188,7 @@ export function AdminUsersModal({
       const res = await client.auth.adminResetPassword({
         email: user.email,
         newPassword: resetPw,
+        currentPassword: resetAdminPw,
       });
       if (res.error) {
         setError(res.error.message);
@@ -157,6 +197,7 @@ export function AdminUsersModal({
       setResetTargetId(null);
       setResetPw("");
       setResetConfirm("");
+      setResetAdminPw("");
       setUsers((prev) =>
         prev.map((u) => (u.id === user.id ? { ...u, active_sessions: 0 } : u)),
       );
@@ -196,14 +237,19 @@ export function AdminUsersModal({
     if (rowBusyId) return;
     setError(null);
     setStatus(null);
+    if (!deleteAdminPw) {
+      setError("Enter your current password to confirm account deletion.");
+      return;
+    }
     setRowBusyId(user.id);
     try {
-      const res = await client.auth.adminDeleteUser(user.id);
+      const res = await client.auth.adminDeleteUser(user.id, deleteAdminPw);
       if (res.error) {
         setError(res.error.message);
         return;
       }
       setConfirmDeleteId(null);
+      setDeleteAdminPw("");
       setUsers((prev) => prev.filter((u) => u.id !== user.id));
       setStatus(`Deleted account ${user.email}.`);
     } finally {
@@ -360,16 +406,24 @@ export function AdminUsersModal({
                     <button
                       type="button"
                       className="secondary-button admin-row-btn"
-                      disabled={busy}
+                      disabled={busy || isSelf || user.is_site_owner}
+                      title={
+                        isSelf || user.is_site_owner
+                          ? "Use Change password in Account menu for site owners"
+                          : "Reset password for this user"
+                      }
                       onClick={() => {
                         setError(null);
                         setConfirmDeleteId(null);
+                        setDeleteAdminPw("");
                         if (isResetting) {
                           setResetTargetId(null);
+                          setResetAdminPw("");
                         } else {
                           setResetTargetId(user.id);
                           setResetPw("");
                           setResetConfirm("");
+                          setResetAdminPw("");
                         }
                       }}
                     >
@@ -395,10 +449,19 @@ export function AdminUsersModal({
                     {canDelete ? (
                       isConfirmingDelete ? (
                         <>
+                          <input
+                            type="password"
+                            autoFocus
+                            autoComplete="current-password"
+                            placeholder="Your password"
+                            value={deleteAdminPw}
+                            onChange={(event) => setDeleteAdminPw(event.target.value)}
+                            style={{ maxWidth: "150px" }}
+                          />
                           <button
                             type="button"
                             className="danger-link admin-row-btn"
-                            disabled={busy}
+                            disabled={busy || !deleteAdminPw}
                             onClick={() => void handleDeleteUser(user)}
                           >
                             {busy ? "Deleting…" : "Confirm delete"}
@@ -407,7 +470,10 @@ export function AdminUsersModal({
                             type="button"
                             className="secondary-button admin-row-btn"
                             disabled={busy}
-                            onClick={() => setConfirmDeleteId(null)}
+                            onClick={() => {
+                              setConfirmDeleteId(null);
+                              setDeleteAdminPw("");
+                            }}
                           >
                             Cancel
                           </button>
@@ -419,7 +485,9 @@ export function AdminUsersModal({
                           disabled={busy}
                           onClick={() => {
                             setResetTargetId(null);
+                            setResetAdminPw("");
                             setConfirmDeleteId(user.id);
+                            setDeleteAdminPw("");
                           }}
                         >
                           <Trash2 aria-hidden="true" />
@@ -440,6 +508,13 @@ export function AdminUsersModal({
                       <input
                         type="password"
                         autoFocus
+                        autoComplete="current-password"
+                        placeholder="Your current password"
+                        value={resetAdminPw}
+                        onChange={(event) => setResetAdminPw(event.target.value)}
+                      />
+                      <input
+                        type="password"
                         autoComplete="new-password"
                         minLength={8}
                         placeholder="New password (min 8 characters)"
@@ -459,7 +534,10 @@ export function AdminUsersModal({
                           type="button"
                           className="secondary-button"
                           disabled={busy}
-                          onClick={() => setResetTargetId(null)}
+                          onClick={() => {
+                            setResetTargetId(null);
+                            setResetAdminPw("");
+                          }}
                         >
                           Cancel
                         </button>

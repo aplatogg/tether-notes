@@ -140,6 +140,8 @@ export function AuthPanel({ client, initialError = null, onContinueLocal }: Auth
 
   function switchMode(nextMode: AuthMode) {
     setMode(nextMode);
+    setPassword("");
+    setConfirmPassword("");
     setError(null);
     setMessage(null);
   }

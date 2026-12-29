@@ -16,7 +16,7 @@ import {
 } from "@/lib/notes/lock";
 import { createDraftNote } from "@/lib/notes/model";
 import type { Note } from "@/lib/notes/types";
-import { SyncEngine } from "@/lib/sync/engine";
+import { SyncEngine, type SyncAdapter } from "@/lib/sync/engine";
 
 interface MockEnv {
   DB: ReturnType<typeof createD1Mock>["db"];
@@ -1312,14 +1312,14 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       const missingUserRes = await callWorker(env, "/api/admin/reset-password", {
         method: "POST",
         headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ email: "missing@example.com", newPassword: "AdminSetPass9!" }),
+        body: JSON.stringify({ email: "missing@example.com", newPassword: "AdminSetPass9!", currentPassword: "OwnerPass1!" }),
       });
       expect(missingUserRes.status).toBe(404);
 
       const adminResetOk = await callWorker(env, "/api/admin/reset-password", {
         method: "POST",
         headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
-        body: JSON.stringify({ email: target.user.email, newPassword: "AdminSetPass9!" }),
+        body: JSON.stringify({ email: target.user.email, newPassword: "AdminSetPass9!", currentPassword: "OwnerPass1!" }),
       });
       expect(adminResetOk.status).toBe(200);
 
@@ -1500,19 +1500,22 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
     // 5. DELETE /api/admin/users/:id: blocks self (400) & other owner (403), deletes regular user (200)
     const delSelf = await callWorker(env, `/api/admin/users/${owner1.user.id}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${owner1.access_token}` },
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "OwnerOne1!" }),
     });
     expect(delSelf.status).toBe(400);
 
     const delOtherOwner = await callWorker(env, `/api/admin/users/${owner2.user.id}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${owner1.access_token}` },
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "OwnerOne1!" }),
     });
     expect(delOtherOwner.status).toBe(403);
 
     const delReg = await callWorker(env, `/api/admin/users/${regular.user.id}`, {
       method: "DELETE",
-      headers: { Authorization: `Bearer ${owner1.access_token}` },
+      headers: { Authorization: `Bearer ${owner1.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ currentPassword: "OwnerOne1!" }),
     });
     expect(delReg.status).toBe(200);
 
@@ -1520,5 +1523,166 @@ describe("TetherNotes audit remediation (#1, #2, #3, #4, #6)", () => {
       .prepare("SELECT id FROM users WHERE id = ?")
       .get(regular.user.id);
     expect(regExists).toBeUndefined();
+  });
+
+  it("Full audit regressions: ?ids cap 90, step-up & owner reset guard, same-ms 409, lock_hash '', security headers, and rescue 409", async () => {
+    const env = createWorkerEnv();
+    const owner = await signUpUser(env, "fa-owner@example.com", "FaOwner1!");
+    const otherOwner = await signUpUser(env, "fa-owner2@example.com", "FaOwner2!");
+    const regular = await signUpUser(env, "fa-user@example.com", "FaUser1!");
+    env.SITE_OWNER_IDS = `${owner.user.id},${otherOwner.user.id}`;
+
+    // Security headers on json()
+    const meRes = await worker.fetch(
+      new Request("https://tether-api.example/api/auth/me", {
+        headers: { Authorization: `Bearer ${owner.access_token}` },
+      }),
+      env as unknown as Parameters<typeof worker.fetch>[1],
+    );
+    expect(meRes.headers.get("Cache-Control")).toBe("no-store");
+    expect(meRes.headers.get("X-Content-Type-Options")).toBe("nosniff");
+
+    // GET /api/notes?ids= rejects 91 IDs with 400 and succeeds with 90 IDs (staying under D1 100-param limit)
+    const ids91 = Array.from({ length: 91 }, () => crypto.randomUUID()).join(",");
+    const res91 = await callWorker(env, `/api/notes?ids=${ids91}`, {
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(res91.status).toBe(400);
+
+    const ids90 = Array.from({ length: 90 }, () => crypto.randomUUID()).join(",");
+    const res90 = await callWorker(env, `/api/notes?ids=${ids90}`, {
+      headers: { Authorization: `Bearer ${regular.access_token}` },
+    });
+    expect(res90.status).toBe(200);
+
+    // Site owner step-up & target owner protection
+    const wrongStepUp = await callWorker(env, "/api/admin/reset-password", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: regular.user.email, newPassword: "NewPass9!", currentPassword: "Wrong!" }),
+    });
+    expect(wrongStepUp.status).toBe(403);
+
+    const resetOwnerTarget = await callWorker(env, "/api/admin/reset-password", {
+      method: "POST",
+      headers: { Authorization: `Bearer ${owner.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ email: otherOwner.user.email, newPassword: "NewPass9!", currentPassword: "FaOwner1!" }),
+    });
+    expect(resetOwnerTarget.status).toBe(403);
+
+    // PUT /api/notes/:id: lock_hash "" normalizes to null, and same-ms updated_at with different content returns 409
+    const noteId = crypto.randomUUID();
+    const t0 = new Date().toISOString();
+    const put1 = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${regular.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: noteId,
+        user_id: regular.user.id,
+        title: "A",
+        body: "Body 1",
+        tags: [],
+        is_pinned: false,
+        is_archived: false,
+        lock_hash: "",
+        folder: "Inbox",
+        created_at: t0,
+        updated_at: t0,
+        operation_id: crypto.randomUUID(),
+      }),
+    });
+    expect(put1.status).toBe(200);
+    expect((put1.json.note as { lock_hash?: unknown }).lock_hash).toBeNull();
+
+    const putSameMsConflict = await callWorker(env, `/api/notes/${noteId}`, {
+      method: "PUT",
+      headers: { Authorization: `Bearer ${regular.access_token}`, "Content-Type": "application/json" },
+      body: JSON.stringify({
+        id: noteId,
+        user_id: regular.user.id,
+        title: "A",
+        body: "Body 2 (different)",
+        tags: [],
+        is_pinned: false,
+        is_archived: false,
+        folder: "Inbox",
+        created_at: t0,
+        updated_at: t0,
+        base_updated_at: "2020-01-01T00:00:00.000Z",
+        operation_id: crypto.randomUUID(),
+      }),
+    });
+    expect(putSameMsConflict.status).toBe(409);
+
+    // Rescue push 409 Conflict preserves local edit via conflict copy
+    const db = createNotesDatabase(`rescue-db-${crypto.randomUUID()}`, {
+      indexedDB: new IDBFactory(),
+      IDBKeyRange,
+    });
+    const repo = new NotesRepository(db);
+    const rescueNoteId = crypto.randomUUID();
+    const wsId = crypto.randomUUID();
+    await db.notes.put({
+      id: rescueNoteId,
+      userId: regular.user.id,
+      title: "Shared",
+      body: "Local offline edit",
+      tags: [],
+      isPinned: false,
+      isArchived: false,
+      lockHash: null,
+      reminderAt: null,
+      folder: "Inbox",
+      workspaceId: wsId,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      syncStatus: "pending",
+    });
+    await db.outbox.put({
+      userId: regular.user.id,
+      noteId: rescueNoteId,
+      kind: "upsert",
+      payload: (await db.notes.get(rescueNoteId))!,
+      baseUpdatedAt: "2026-01-01T00:00:00.000Z",
+      operationId: "op-rescue-1",
+      attempts: 0,
+      createdAt: "2026-01-01T00:01:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+    });
+    const remoteServerNote: Note = {
+      id: rescueNoteId,
+      userId: regular.user.id,
+      title: "Shared",
+      body: "Remote edit",
+      tags: [],
+      isPinned: false,
+      isArchived: false,
+      lockHash: null,
+      reminderAt: null,
+      folder: "Inbox",
+      workspaceId: null,
+      deletedAt: null,
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:02:00.000Z",
+      syncStatus: "synced",
+    };
+    const mockAdapter: SyncAdapter = {
+      async pull() { return [remoteServerNote]; },
+      async upsert(note) {
+        if (note.workspaceId) throw new Error("Not a member of target workspace");
+        if (note.id === rescueNoteId) return { conflict: true, note: remoteServerNote };
+        return note;
+      },
+      async softDelete(note) { return note; },
+      subscribe() { return () => {}; },
+    };
+    const engine = new SyncEngine(repo, mockAdapter, regular.user.id);
+    await engine.push();
+    const allLocal = await db.notes.where("userId").equals(regular.user.id).toArray();
+    expect(allLocal.length).toBe(2);
+    expect(allLocal.some((n: Note) => n.body === "Local offline edit" && n.title.includes("Conflict copy"))).toBe(true);
+    expect(allLocal.some((n: Note) => n.id === rescueNoteId && n.body === "Remote edit")).toBe(true);
+    await db.delete();
   });
 });

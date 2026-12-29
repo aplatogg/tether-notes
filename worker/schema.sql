@@ -110,6 +110,10 @@ CREATE INDEX IF NOT EXISTS idx_workspace_invites_email ON workspace_invites(emai
 CREATE INDEX IF NOT EXISTS idx_note_shares_note ON note_shares(note_id);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_note_shares_active_note ON note_shares(note_id) WHERE revoked_at IS NULL;
 CREATE INDEX IF NOT EXISTS idx_rate_limits_reset ON rate_limits(reset_at);
+CREATE INDEX IF NOT EXISTS idx_workspaces_owner ON workspaces(owner_id);
+CREATE INDEX IF NOT EXISTS idx_workspace_invites_inviter ON workspace_invites(inviter_id);
+CREATE INDEX IF NOT EXISTS idx_note_shares_owner ON note_shares(owner_id);
+CREATE INDEX IF NOT EXISTS idx_users_created ON users(created_at);
 
 CREATE TABLE IF NOT EXISTS password_resets (
   token_hash TEXT PRIMARY KEY,
