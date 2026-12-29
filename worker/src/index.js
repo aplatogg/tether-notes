@@ -1067,8 +1067,8 @@ export default {
         if (newPassword.length > 128) {
           return errorJson(request, "Password cannot exceed 128 characters.", 400);
         }
-        if (!currentPassword) {
-          return errorJson(request, "Current password is required.", 403);
+        if (!currentPassword || currentPassword.length > 128) {
+          return errorJson(request, "Current password is incorrect.", 403);
         }
         const actorRow = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
           .bind(auth.user.id)
@@ -1247,8 +1247,8 @@ export default {
         }
         const currentPassword =
           typeof parsedDel.data?.currentPassword === "string" ? parsedDel.data.currentPassword : "";
-        if (!currentPassword) {
-          return errorJson(request, "Current password is required.", 403);
+        if (!currentPassword || currentPassword.length > 128) {
+          return errorJson(request, "Current password is incorrect.", 403);
         }
         const actorRow = await env.DB.prepare("SELECT password_hash FROM users WHERE id = ?")
           .bind(auth.user.id)

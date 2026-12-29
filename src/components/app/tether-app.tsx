@@ -752,6 +752,7 @@ function NotesWorkspace({
 
   const flushOnUnload = useEffectEvent(() => {
     if (skipFlushOnUnmountRef.current) return;
+    if (client && !client.auth.hasActiveSession()) return;
     void flushCurrentDraft();
   });
 
@@ -857,6 +858,13 @@ function NotesWorkspace({
     }
   }
 
+  const handleTauriClose = useEffectEvent(async () => {
+    await Promise.race([
+      flushCurrentDraft().catch(() => {}),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
+    ]);
+  });
+
   useEffect(() => {
     if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
     let cancelled = false;
@@ -867,14 +875,15 @@ function NotesWorkspace({
           import("@tauri-apps/api/event"),
           import("@tauri-apps/api/core"),
         ]);
-        if (cancelled) return;
-        unlisten = await listen("tether://request-close", async () => {
-          await Promise.race([
-            flushCurrentDraft().catch(() => {}),
-            new Promise<void>((resolve) => window.setTimeout(resolve, 1500)),
-          ]);
+        const fn = await listen("tether://request-close", async () => {
+          await handleTauriClose();
           await invoke("confirm_exit").catch(() => {});
         });
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
       } catch {
         // ignore outside Tauri runtime
       }
@@ -2742,11 +2751,13 @@ function CloudWorkspace({
       if (!active) return;
       const prevUserId = lastSignedInUserIdRef.current;
       lastSignedInUserIdRef.current = nextSession?.user?.id ?? null;
-      if (event === "SIGNED_OUT" && prevUserId && !cleanupHandledRef.current) {
-        void cleanupLocalSessionData(prevUserId);
-      }
       setAuthError(null);
       setSession(nextSession);
+      if (event === "SIGNED_OUT" && prevUserId && !cleanupHandledRef.current) {
+        window.setTimeout(() => {
+          void cleanupLocalSessionData(prevUserId);
+        }, 60);
+      }
     });
 
     return () => {
@@ -2755,6 +2766,35 @@ function CloudWorkspace({
       data.subscription.unsubscribe();
     };
   }, [client, attempt]);
+
+  useEffect(() => {
+    if (useLocalMode || session) return;
+    if (typeof window === "undefined" || !("__TAURI_INTERNALS__" in window)) return;
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    void (async () => {
+      try {
+        const [{ listen }, { invoke }] = await Promise.all([
+          import("@tauri-apps/api/event"),
+          import("@tauri-apps/api/core"),
+        ]);
+        const fn = await listen("tether://request-close", async () => {
+          await invoke("confirm_exit").catch(() => {});
+        });
+        if (cancelled) {
+          fn();
+          return;
+        }
+        unlisten = fn;
+      } catch {
+        // ignore outside Tauri runtime
+      }
+    })();
+    return () => {
+      cancelled = true;
+      unlisten?.();
+    };
+  }, [useLocalMode, session]);
 
   if (useLocalMode) {
     return <NotesWorkspace userId={null} email={null} adapter={null} client={null} />;

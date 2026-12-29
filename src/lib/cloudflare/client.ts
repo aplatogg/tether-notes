@@ -363,6 +363,10 @@ export class CloudflareTetherClient {
       }
     },
 
+    hasActiveSession: (): boolean => {
+      return Boolean(this.getActiveSession()?.access_token);
+    },
+
     clearLocalSession: (): void => {
       this.verifiedSessionToken = null;
       this.setActiveSession(null);

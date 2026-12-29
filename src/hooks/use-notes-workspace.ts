@@ -142,12 +142,21 @@ export function useNotesWorkspace(
   // waiting for the next pull to come back over the network. Plain callbacks
   // (not Effect Events) because user handlers invoke them, and the updater form
   // keeps them correct without subscribing to serverNotes.
+  const syncChannelRef = useRef<BroadcastChannel | null>(null);
+  const senderIdRef = useRef<string>(
+    typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : `${Date.now()}-${Math.random()}`,
+  );
+
   const broadcastLocalWrite = () => {
-    if (!userId || typeof BroadcastChannel === "undefined") return;
+    if (!userId || !syncChannelRef.current) return;
     try {
-      const ch = new BroadcastChannel("tether-sync");
-      ch.postMessage({ type: "LOCAL_WRITE", userId });
-      ch.close();
+      syncChannelRef.current.postMessage({
+        type: "LOCAL_WRITE",
+        userId,
+        senderId: senderIdRef.current,
+      });
     } catch {
       // ignore broadcast errors
     }
@@ -234,8 +243,15 @@ export function useNotesWorkspace(
     let syncChannel: BroadcastChannel | null = null;
     if (typeof BroadcastChannel !== "undefined") {
       syncChannel = new BroadcastChannel("tether-sync");
-      syncChannel.onmessage = (event: MessageEvent<{ type?: string; userId?: string }>) => {
-        if (event.data?.type === "LOCAL_WRITE" && event.data.userId === userId) {
+      syncChannelRef.current = syncChannel;
+      syncChannel.onmessage = (
+        event: MessageEvent<{ type?: string; userId?: string; senderId?: string }>,
+      ) => {
+        if (
+          event.data?.type === "LOCAL_WRITE" &&
+          event.data.userId === userId &&
+          event.data.senderId !== senderIdRef.current
+        ) {
           void engine.sync();
         }
       };
@@ -246,6 +262,7 @@ export function useNotesWorkspace(
       unsubscribe();
       offRemote();
       window.removeEventListener("focus", handleFocus);
+      syncChannelRef.current = null;
       syncChannel?.close();
       engineRef.current = null;
       setServerNotes(null);
